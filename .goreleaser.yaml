@@ -10,10 +10,13 @@ builds:
       - CGO_ENABLED=0
     ldflags:
       - -s -w -X github.com/Waddah0-0/gemini-pc-mcp/internal/server.Version={{.Version}}
+    # macOS (darwin) is excluded from published release binaries until a real
+    # darwin platform backend replaces the ErrUnsupported stubs in
+    # internal/platform/other.go. CI still cross-compiles and test-compiles
+    # darwin targets so other.go never bitrots.
     goos:
       - windows
       - linux
-      - darwin
     goarch:
       - amd64
       - arm64

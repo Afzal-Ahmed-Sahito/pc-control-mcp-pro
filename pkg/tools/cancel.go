@@ -82,6 +82,26 @@ func (c *CancelController) Trigger() int {
 	return len(cancels)
 }
 
+// CancelActive cancels every in-flight tool call immediately without activating
+// the Esc cooldown window. Used by global pause and graceful shutdown.
+// Returns the number of active tool calls that were cancelled.
+func (c *CancelController) CancelActive() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.active))
+	for _, fn := range c.active {
+		cancels = append(cancels, fn)
+	}
+	c.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	return len(cancels)
+}
+
 // HasActive reports whether at least one tool call is currently executing.
 func (c *CancelController) HasActive() bool {
 	if c == nil {

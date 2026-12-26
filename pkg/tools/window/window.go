@@ -49,6 +49,9 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return windowListOutput{}, err
 		}
+		if wins == nil {
+			wins = make([]platform.WindowInfo, 0)
+		}
 		return windowListOutput{Count: len(wins), Windows: wins}, nil
 	})
 }
@@ -73,6 +76,9 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 		Name:        "window_manage",
 		Title:       "Manage Window",
 		Description: "Focus, minimize, maximize, restore, move/resize, or close an open window by handle or title substring.",
+		InputSchema: tools.InputSchemaWithEnums[windowManageInput](map[string][]any{
+			"action": {"focus", "minimize", "maximize", "restore", "close", "move_resize"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),

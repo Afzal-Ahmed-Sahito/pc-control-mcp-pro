@@ -3,6 +3,9 @@ package platform
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -182,4 +185,65 @@ type Platform interface {
 
 	// Close releases any background platform workers (e.g. warm UIA process).
 	Close() error
+}
+
+var validNamedKeys = map[string]struct{}{
+	"ctrl": {}, "control": {}, "lctrl": {}, "rctrl": {},
+	"shift": {}, "lshift": {}, "rshift": {},
+	"alt": {}, "lalt": {}, "option": {}, "ralt": {},
+	"win": {}, "lwin": {}, "meta": {}, "super": {}, "cmd": {}, "command": {}, "rwin": {},
+	"enter": {}, "return": {}, "tab": {}, "esc": {}, "escape": {},
+	"space": {}, "spacebar": {},
+	"backspace": {}, "bksp": {}, "bs": {},
+	"delete": {}, "del": {}, "insert": {}, "ins": {},
+	"home": {}, "end": {}, "pageup": {}, "pgup": {}, "pagedown": {}, "pgdn": {},
+	"up": {}, "down": {}, "left": {}, "right": {},
+	"printscreen": {}, "prtsc": {}, "prtscn": {}, "print": {},
+	"menu": {}, "apps": {}, "capslock": {},
+	"f1": {}, "f2": {}, "f3": {}, "f4": {}, "f5": {}, "f6": {},
+	"f7": {}, "f8": {}, "f9": {}, "f10": {}, "f11": {}, "f12": {},
+	"f13": {}, "f14": {}, "f15": {}, "f16": {}, "f17": {}, "f18": {},
+	"f19": {}, "f20": {}, "f21": {}, "f22": {}, "f23": {}, "f24": {},
+	"volume_mute": {}, "mute": {}, "volume_down": {}, "volume_up": {},
+	"media_next": {}, "next": {}, "media_prev": {}, "prev": {},
+	"media_stop": {}, "stop": {}, "media_play_pause": {}, "play_pause": {},
+	"-": {}, "minus": {}, "subtract": {}, "dash": {}, "underscore": {},
+	"=": {}, "+": {}, "plus": {}, "add": {}, "equal": {}, "equals": {},
+	"*": {}, "multiply": {}, "numpad_multiply": {},
+	"divide": {}, "numpad_divide": {},
+	"numpad_add": {}, "numpad_subtract": {}, "decimal": {}, "numpad_decimal": {},
+	"numpad0": {}, "numpad1": {}, "numpad2": {}, "numpad3": {}, "numpad4": {},
+	"numpad5": {}, "numpad6": {}, "numpad7": {}, "numpad8": {}, "numpad9": {},
+	"[": {}, "lbracket": {}, "]": {}, "rbracket": {},
+	`\`: {}, "backslash": {}, ";": {}, "semicolon": {}, "'": {}, "quote": {},
+	",": {}, "comma": {}, ".": {}, "period": {}, "/": {}, "slash": {}, "`": {}, "backtick": {},
+}
+
+// ValidateKeyName checks whether raw is a supported key name for key_press,
+// key_down, key_up, or key_combo before executing any multi-step GUI batch.
+func ValidateKeyName(raw string) error {
+	if raw == " " {
+		return nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("key name is required")
+	}
+	k := strings.ToLower(trimmed)
+	if len(k) == 1 {
+		c := k[0]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			return nil
+		}
+	}
+	if _, ok := validNamedKeys[k]; ok {
+		return nil
+	}
+	if runtime.GOOS != "windows" {
+		runes := []rune(trimmed)
+		if len(runes) == 1 && runes[0] >= 0x20 && runes[0] <= 0x7e {
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown key %q", raw)
 }

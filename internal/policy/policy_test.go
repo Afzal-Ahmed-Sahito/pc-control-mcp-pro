@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
@@ -355,5 +356,275 @@ func TestAuditRingBufferUTF8AndRotation(t *testing.T) {
 	// Verify rotated backup file exists.
 	if _, err := os.Stat(auditPath + ".1"); err != nil {
 		t.Fatalf("expected rotated audit backup %s.1 to exist: %v", auditPath, err)
+	}
+}
+
+func TestAuditRotationLockedFileNoDataLossAndRecovery(t *testing.T) {
+	tmpDir := t.TempDir()
+	auditPath := filepath.Join(tmpDir, "audit.jsonl")
+	cfg := config.DefaultConfig().Policy
+	cfg.AuditLogPath = auditPath
+
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	eng.auditMu.Lock()
+	eng.auditMaxBytes = 256
+	eng.auditRetryBackoff = 15 * time.Millisecond
+	eng.auditMu.Unlock()
+
+	// Seed initial events just under the threshold.
+	eng.RecordAudit(AuditEvent{Tool: "seed_event", Transport: "stdio", Args: strings.Repeat("A", 120), OK: true})
+	seedBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if runtime.GOOS == "windows" {
+		// Hold a read-only handle on audit.jsonl to force os.Rename failure during rotation.
+		reader, err := os.Open(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 6; i++ {
+			eng.RecordAudit(AuditEvent{Tool: "locked_event", Transport: "http", Args: strings.Repeat("B", 100), OK: true})
+		}
+		_ = reader.Close()
+
+		afterLocked, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(afterLocked) <= len(seedBytes) {
+			t.Fatalf("audit log lost data under reader lock: before=%d after=%d", len(seedBytes), len(afterLocked))
+		}
+		if !strings.HasPrefix(string(afterLocked), string(seedBytes)) {
+			t.Fatal("audit log truncated or overwrote original events under reader lock")
+		}
+		if !strings.Contains(string(afterLocked), "locked_event") {
+			t.Fatal("new audit events were not appended while rotation was blocked")
+		}
+
+		// After releasing lock and backoff expires, rotation must succeed cleanly.
+		time.Sleep(30 * time.Millisecond)
+		eng.RecordAudit(AuditEvent{Tool: "post_unlock_event", Transport: "http", Args: "ok", OK: true})
+		backupBytes, err := os.ReadFile(auditPath + ".1")
+		if err != nil {
+			t.Fatalf("expected backup audit.jsonl.1 after unlock: %v", err)
+		}
+		if !strings.Contains(string(backupBytes), "seed_event") || !strings.Contains(string(backupBytes), "locked_event") {
+			t.Fatal("rotated backup missing pre-unlock events")
+		}
+		curBytes, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(curBytes), "post_unlock_event") {
+			t.Fatal("current audit log missing post_unlock_event")
+		}
+	}
+
+	// Simulate transient open error (auditFile == nil while hasAuditFile == true) and verify lazy reopen.
+	eng.auditMu.Lock()
+	if eng.auditFile != nil {
+		_ = eng.auditFile.Close()
+		eng.auditFile = nil
+	}
+	eng.auditRetryAfter = time.Now().Add(15 * time.Millisecond)
+	eng.auditMu.Unlock()
+
+	time.Sleep(25 * time.Millisecond)
+	eng.RecordAudit(AuditEvent{Tool: "lazy_reopen_event", Transport: "stdio", OK: true})
+	finalBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(finalBytes), "lazy_reopen_event") {
+		t.Fatal("expected RecordAudit to lazily reopen auditFile after transient nil")
+	}
+}
+
+func TestWindowsTrailingSpaceRejectedOnAllowedPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific trailing space validation")
+	}
+	root := t.TempDir()
+	cfg := config.DefaultConfig().Policy
+	cfg.Profile = config.ProfileFull
+	cfg.AuditLogPath = ""
+	cfg.AllowedPaths = []string{root}
+
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for _, bad := range []string{
+		filepath.Join(root, "trail_file "),
+		filepath.Join(root, "trail_file."),
+		`\\?\` + filepath.Join(root, "trail_file "),
+		"trail_file ",
+	} {
+		if err := eng.CheckPath(bad, true); err == nil {
+			t.Fatalf("expected Windows trailing-space/dot path %q to be rejected even inside allowed_paths", bad)
+		}
+	}
+	if err := eng.CheckPath(filepath.Join(root, "normal_file.txt"), true); err != nil {
+		t.Fatalf("expected normal file to pass: %v", err)
+	}
+}
+
+func TestBalancedCommandErrorIsHumanReadable(t *testing.T) {
+	cfg := config.DefaultConfig().Policy
+	cfg.Profile = config.ProfileBalanced
+	cfg.AuditLogPath = ""
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	for _, cmd := range []string{"powershell -enc AAAA", "diskpart", "rm -rf /"} {
+		err := eng.CheckCommand(cmd)
+		if !errors.Is(err, ErrCmdDenied) {
+			t.Fatalf("expected ErrCmdDenied for %q, got %v", cmd, err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "(?i)") || strings.Contains(msg, `\b`) {
+			t.Fatalf("CheckCommand(%q) leaked raw regex syntax: %q", cmd, msg)
+		}
+	}
+}
+
+func TestPathWalkCheckerSecurityParity(t *testing.T) {
+	root := t.TempDir()
+	allowedDir := filepath.Join(root, "allowed")
+	deniedSub := filepath.Join(allowedDir, "secret")
+	outsideDir := filepath.Join(root, "outside")
+	for _, d := range []string{allowedDir, deniedSub, outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	okFile := filepath.Join(allowedDir, "ok.txt")
+	deniedFile := filepath.Join(allowedDir, "blocked.txt")
+	secretFile := filepath.Join(deniedSub, "key.pem")
+	outsideFile := filepath.Join(outsideDir, "ext.txt")
+	for _, f := range []string{okFile, deniedFile, secretFile, outsideFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.DefaultConfig().Policy
+	cfg.Profile = config.ProfileFull
+	cfg.AuditLogPath = ""
+	cfg.AllowedPaths = []string{allowedDir}
+	cfg.DeniedPaths = []string{deniedSub, deniedFile}
+
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	walker := eng.NewPathWalkChecker(false)
+	if err := walker.CheckDir(allowedDir); err != nil {
+		t.Fatalf("CheckDir(allowedDir): %v", err)
+	}
+	if err := walker.CheckEntry(okFile, false, true); err != nil {
+		t.Fatalf("expected okFile allowed, got %v", err)
+	}
+	if err := walker.CheckEntry(deniedFile, false, true); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("expected deniedFile denied via walk checker, got %v", err)
+	}
+	if err := walker.CheckDir(deniedSub); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("expected deniedSub denied via CheckDir, got %v", err)
+	}
+	if err := walker.CheckEntry(outsideFile, false, true); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("expected outsideFile denied via walk checker fallback, got %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := walker.CheckEntry(filepath.Join(allowedDir, "CON.txt"), false, true); err == nil {
+			t.Fatal("expected Windows reserved device name rejected by walk checker")
+		}
+		if err := walker.CheckEntry(filepath.Join(allowedDir, "ok.txt:ads"), false, true); err == nil {
+			t.Fatal("expected Windows ADS rejected by walk checker")
+		}
+	}
+
+	// Pause must immediately block walk checker entries.
+	eng.SetPaused(true)
+	if err := walker.CheckEntry(okFile, false, true); !errors.Is(err, ErrPaused) {
+		t.Fatalf("expected ErrPaused in walk checker, got %v", err)
+	}
+	eng.SetPaused(false)
+}
+
+func TestPolicyGettersAndCheckToolNoRateLimit(t *testing.T) {
+	cfg := config.DefaultConfig().Policy
+	cfg.Profile = config.ProfileReadOnly
+	cfg.AuditLogPath = ""
+	cfg.RateLimitPerMin = 1
+	cfg.DisabledTools = []string{"clipboard_get"}
+
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	if eng.Profile() != config.ProfileReadOnly {
+		t.Fatalf("Profile() = %q, want readonly", eng.Profile())
+	}
+	if eng.Paused() {
+		t.Fatal("expected Paused() == false initially")
+	}
+	if eng.ToolAllowed("clipboard_get", true) {
+		t.Fatal("disabled tool should not be allowed")
+	}
+	if eng.ToolAllowed("fs_write", false) {
+		t.Fatal("write tool should not be allowed in readonly")
+	}
+	if !eng.ToolAllowed("fs_read", true) {
+		t.Fatal("read-only tool should be allowed in readonly")
+	}
+
+	// CheckToolNoRateLimit should not consume the single rate-limit token.
+	for i := 0; i < 5; i++ {
+		if err := eng.CheckToolNoRateLimit("batch_read", true); err != nil {
+			t.Fatalf("CheckToolNoRateLimit iter %d failed: %v", i, err)
+		}
+	}
+	if err := eng.CheckTool("fs_read", true); err != nil {
+		t.Fatalf("first real CheckTool should still have its token: %v", err)
+	}
+	if err := eng.CheckTool("fs_read", true); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second CheckTool should hit rate limit, got %v", err)
+	}
+
+	// Readonly blocks writes in CheckPath and CheckCommand.
+	if err := eng.CheckPath(t.TempDir(), true); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied for write in readonly, got %v", err)
+	}
+	if err := eng.CheckCommand("echo hi"); !errors.Is(err, ErrToolDenied) {
+		t.Fatalf("expected ErrToolDenied for CheckCommand in readonly, got %v", err)
+	}
+	eng.SetPaused(true)
+	if !eng.Paused() {
+		t.Fatal("expected Paused() == true")
+	}
+	if err := eng.CheckToolNoRateLimit("batch_read", true); !errors.Is(err, ErrPaused) {
+		t.Fatalf("expected ErrPaused in CheckToolNoRateLimit, got %v", err)
+	}
+	if err := eng.CheckPath(t.TempDir(), false); !errors.Is(err, ErrPaused) {
+		t.Fatalf("expected ErrPaused in CheckPath, got %v", err)
+	}
+	if err := eng.CheckCommand("echo hi"); !errors.Is(err, ErrPaused) {
+		t.Fatalf("expected ErrPaused in CheckCommand, got %v", err)
 	}
 }

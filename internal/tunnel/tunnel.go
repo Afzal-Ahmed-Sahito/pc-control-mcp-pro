@@ -124,7 +124,10 @@ func scanAndDrain(r io.Reader, onLine func(string)) {
 	_, _ = io.Copy(io.Discard, r)
 }
 
-func findBinary(name string) (string, error) {
+// FindBinary locates a tunnel CLI executable by searching PATH, the directory
+// containing the current executable, and platform-specific install locations
+// (such as %ProgramFiles%\Tailscale\tailscale.exe on Windows).
+func FindBinary(name string) (string, error) {
 	if p, err := exec.LookPath(name); err == nil {
 		return p, nil
 	}
@@ -137,8 +140,19 @@ func findBinary(name string) (string, error) {
 			return candidate, nil
 		}
 	}
+	if strings.EqualFold(name, "tailscale") && runtime.GOOS == "windows" {
+		fallback := windowsTailscaleFallbackPath()
+		if _, statErr := os.Stat(fallback); statErr == nil {
+			return fallback, nil
+		}
+	}
 	return "", fmt.Errorf("%s binary not found in PATH or beside gemini-pc-mcp", name)
 }
+
+var (
+	lookPathBinary = FindBinary
+	execTunnelCmd  = exec.CommandContext
+)
 
 func normalizeAddr(raw string) (host, port string, ok bool) {
 	s := strings.TrimSpace(raw)
@@ -201,9 +215,9 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 	if domain != "" && (strings.HasPrefix(domain, "-") || strings.ContainsAny(domain, " \t\r\n")) {
 		return nil, fmt.Errorf("invalid ngrok domain %q", domain)
 	}
-	bin, err := findBinary("ngrok")
+	bin, err := lookPathBinary("ngrok")
 	if err != nil {
-		return nil, errors.New("ngrok binary not found in PATH — install ngrok or choose another tunnel provider")
+		return nil, errors.New("ngrok binary not found in PATH; install ngrok or choose another tunnel provider")
 	}
 
 	args := []string{"http", "http://" + opts.LocalAddr, "--log=stdout", "--log-format=json"}
@@ -212,7 +226,7 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, bin, args...)
+	cmd := execTunnelCmd(procCtx, bin, args...)
 	configureTunnelCmd(cmd)
 
 	stdout, err := cmd.StdoutPipe()
@@ -324,13 +338,13 @@ func startNgrok(ctx context.Context, opts Options) (Tunnel, error) {
 var tryCloudflareRx = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
 
 func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
-	bin, err := findBinary("cloudflared")
+	bin, err := lookPathBinary("cloudflared")
 	if err != nil {
-		return nil, errors.New("cloudflared binary not found in PATH or beside gemini-pc-mcp — install cloudflared or use --tunnel ngrok")
+		return nil, errors.New("cloudflared binary not found in PATH or beside gemini-pc-mcp; install cloudflared or choose another tunnel provider")
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, bin, "tunnel", "--url", "http://"+opts.LocalAddr, "--protocol", "http2", "--no-autoupdate")
+	cmd := execTunnelCmd(procCtx, bin, "tunnel", "--url", "http://"+opts.LocalAddr, "--protocol", "http2", "--no-autoupdate")
 	configureTunnelCmd(cmd)
 
 	stdout, err := cmd.StdoutPipe()
@@ -413,20 +427,13 @@ func windowsTailscaleFallbackPath() string {
 }
 
 func startTailscale(ctx context.Context, opts Options) (Tunnel, error) {
-	bin, err := findBinary("tailscale")
-	if err != nil && runtime.GOOS == "windows" {
-		fallback := windowsTailscaleFallbackPath()
-		if _, statErr := os.Stat(fallback); statErr == nil {
-			bin = fallback
-			err = nil
-		}
-	}
+	bin, err := lookPathBinary("tailscale")
 	if err != nil {
-		return nil, errors.New("tailscale binary not found in PATH or Program Files\\Tailscale — install Tailscale first")
+		return nil, errors.New("tailscale binary not found in PATH or Program Files\\Tailscale; install Tailscale first")
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, bin, "funnel", "http://"+opts.LocalAddr)
+	cmd := execTunnelCmd(procCtx, bin, "funnel", "http://"+opts.LocalAddr)
 	configureTunnelCmd(cmd)
 
 	stdout, err := cmd.StdoutPipe()

@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -26,7 +29,28 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "0.1.0-dev"
+var Version = "0.4.1-dev"
+
+func init() {
+	info, ok := debug.ReadBuildInfo()
+	Version = resolveVersion(Version, info, ok)
+}
+
+func resolveVersion(current string, info *debug.BuildInfo, ok bool) string {
+	if !strings.HasSuffix(current, "-dev") || !ok || info == nil {
+		return current
+	}
+	v := strings.TrimSpace(info.Main.Version)
+	if v == "" || v == "(devel)" {
+		return current
+	}
+	return strings.TrimPrefix(v, "v")
+}
+
+// HTTPHandlerOptions configures optional hooks on the HTTP router.
+type HTTPHandlerOptions struct {
+	OnPause func(paused bool)
+}
 
 // NewMCPServer constructs the MCP server and registers all tool packs and resources.
 func NewMCPServer(deps tools.Dependencies) *mcp.Server {
@@ -68,7 +92,13 @@ func RunStdio(ctx context.Context, srv *mcp.Server) error {
 }
 
 // NewHTTPHandler builds the full HTTP router combining OAuth 2.1, Streamable HTTP /mcp, and local-only /ui.
-func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine) http.Handler {
+func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine, opts ...HTTPHandlerOptions) http.Handler {
+	var onPause func(bool)
+	for _, opt := range opts {
+		if opt.OnPause != nil {
+			onPause = opt.OnPause
+		}
+	}
 	mux := http.NewServeMux()
 
 	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery endpoints (protected against DNS rebinding).
@@ -183,7 +213,11 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		wasPaused := pol.Paused()
 		pol.SetPaused(req.Paused)
+		if onPause != nil && req.Paused != wasPaused {
+			onPause(req.Paused)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"paused": pol.Paused()})
 	})))
@@ -197,6 +231,35 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		if !hasLocalAPIHeader(r) {
 			http.Error(w, "forbidden: missing X-Requested-With header", http.StatusForbidden)
 			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err != nil {
+			http.Error(w, "failed to read request body", http.StatusBadRequest)
+			return
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 {
+			var req struct {
+				ClientID string `json:"client_id"`
+			}
+			if err := json.Unmarshal(trimmed, &req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			cid := strings.TrimSpace(req.ClientID)
+			if cid != "" {
+				if err := authSrv.Store().RevokeClient(cid); err != nil {
+					if errors.Is(err, auth.ErrClientNotFound) {
+						http.Error(w, "client not found", http.StatusNotFound)
+						return
+					}
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "revoked", "client_id": cid})
+				return
+			}
 		}
 		if err := authSrv.Store().RevokeAll(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -297,6 +360,14 @@ func mcpURLFromPublic(pub string) string {
 	return strings.TrimRight(pub, "/") + "/mcp"
 }
 
+func isLoopbackRequestHost(reqHost string) bool {
+	if reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1" {
+		return true
+	}
+	ip := net.ParseIP(reqHost)
+	return ip != nil && ip.IsLoopback()
+}
+
 // allowedHostMiddleware prevents DNS rebinding while permitting the active HTTPS tunnel host.
 func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -309,6 +380,8 @@ func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler
 		allowed := reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1"
 		if !allowed {
 			if pubHost := authSrv.PublicHost(); pubHost != "" && reqHost == pubHost {
+				allowed = true
+			} else if ip := net.ParseIP(reqHost); ip != nil && ip.IsLoopback() {
 				allowed = true
 			}
 		}
@@ -384,7 +457,7 @@ func isDirectLoopback(r *http.Request) bool {
 		reqHost = h
 	}
 	reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
-	return reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1"
+	return isLoopbackRequestHost(reqHost)
 }
 
 var localDashboardHTMLBytes = []byte(localDashboardHTML)
@@ -444,9 +517,18 @@ const localDashboardHTML = `<!doctype html>
     font-weight: 600;
     font-family: var(--mono);
   }
+  .ver { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-left: 8px; }
   .status { font-family: var(--mono); font-size: 12px; color: var(--ok); margin-left: 10px; }
   .status.paused { color: var(--err); }
   .actions { display: flex; gap: 14px; }
+  .feedback {
+    margin: 10px 0 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    min-height: 0;
+  }
+  .feedback.err { color: var(--err); }
   button {
     padding: 0;
     border: none;
@@ -459,10 +541,11 @@ const localDashboardHTML = `<!doctype html>
     text-underline-offset: 3px;
   }
   button:hover { opacity: 0.7; }
+  button:disabled { opacity: 0.4; cursor: default; text-decoration: none; }
   button.danger { color: var(--err); }
 
   dl {
-    margin: 18px 0 28px;
+    margin: 18px 0 22px;
     display: grid;
     grid-template-columns: 110px 1fr;
     row-gap: 8px;
@@ -480,6 +563,22 @@ const localDashboardHTML = `<!doctype html>
     word-break: break-all;
   }
   .copy { color: var(--muted); font-size: 11.5px; flex-shrink: 0; }
+
+  .sec-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+    margin: 0 0 4px;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .clients { margin-bottom: 22px; }
+  .c-name { word-break: break-word; }
+  .c-src { color: var(--muted); white-space: nowrap; width: 64px; }
+  .c-act { text-align: right; white-space: nowrap; width: 92px; padding-right: 0; }
 
   .log-bar {
     display: flex;
@@ -517,7 +616,7 @@ const localDashboardHTML = `<!doctype html>
   .d { color: var(--muted); text-align: right; white-space: nowrap; width: 62px; padding-right: 12px; }
   .a { color: var(--muted); word-break: break-word; }
   .a.err { color: var(--err); }
-  .empty { padding: 20px 0; color: var(--muted); font-family: var(--mono); font-size: 12px; }
+  .empty { padding: 14px 0; color: var(--muted); font-family: var(--mono); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -525,22 +624,33 @@ const localDashboardHTML = `<!doctype html>
   <header>
     <div>
       <h1 style="display:inline">gemini-pc-mcp</h1>
+      <span id="ver" class="ver"></span>
       <span id="status" class="status">running</span>
     </div>
     <div class="actions">
       <button id="pauseBtn" onclick="togglePause()">pause</button>
-      <button class="danger" onclick="revokeAll()">revoke</button>
+      <button id="revokeAllBtn" class="danger" onclick="revokeAll()">revoke all</button>
     </div>
   </header>
+  <div id="feedback" class="feedback" hidden></div>
 
   <dl>
     <dt>endpoint</dt>
-    <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" onclick="copyEl('mcpUrl','cUrl')">copy</button></dd>
+    <dd><span id="mcpUrl">-</span><button class="copy" id="cUrl" onclick="copyEl('mcpUrl','cUrl')" hidden>copy</button></dd>
     <dt>pairing pin</dt>
-    <dd><span id="pin">-</span><button class="copy" id="cPin" onclick="copyEl('pin','cPin')">copy</button></dd>
+    <dd><span id="pin">-</span><button class="copy" id="cPin" onclick="copyEl('pin','cPin')" hidden>copy</button></dd>
     <dt>session</dt>
     <dd id="meta">-</dd>
   </dl>
+
+  <div class="clients">
+    <div class="sec-bar"><span id="clientsLabel">paired clients (0)</span></div>
+    <table>
+      <tbody id="clientsBody">
+        <tr><td class="empty">no paired clients</td></tr>
+      </tbody>
+    </table>
+  </div>
 
   <div class="log-bar">
     <span id="logLabel">activity (0)</span>
@@ -554,18 +664,76 @@ const localDashboardHTML = `<!doctype html>
 </main>
 <script>
 let paused = false;
+let offline = false;
 let rows = [];
+let lastAuditSig = '';
+let lastClientsSig = '';
+let feedbackTimer = null;
+const PLACEHOLDERS = new Set(['', '-', 'localhost only', '(custom passphrase configured)']);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+function showFeedback(msg, isErr) {
+  const el = document.getElementById('feedback');
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'feedback';
+    return;
+  }
+  el.hidden = false;
+  el.textContent = msg;
+  el.className = 'feedback' + (isErr ? ' err' : '');
+  if (feedbackTimer) clearTimeout(feedbackTimer);
+  feedbackTimer = setTimeout(() => { el.hidden = true; }, isErr ? 5000 : 2500);
+}
+
+function setOffline(isOffline) {
+  offline = isOffline;
+  const st = document.getElementById('status');
+  const pb = document.getElementById('pauseBtn');
+  const rb = document.getElementById('revokeAllBtn');
+  pb.disabled = isOffline;
+  rb.disabled = isOffline;
+  if (isOffline) {
+    st.textContent = 'offline';
+    st.className = 'status paused';
+  }
+}
+
 async function copyEl(id, btnId) {
+  const b = document.getElementById(btnId);
+  if (b.hidden || b.disabled) return;
   const v = document.getElementById(id).textContent.trim();
-  if (!v || v === '-') return;
+  if (PLACEHOLDERS.has(v)) return;
   try {
     await navigator.clipboard.writeText(v);
-    const b = document.getElementById(btnId);
     b.textContent = 'copied';
     setTimeout(() => b.textContent = 'copy', 1000);
-  } catch (e) {}
+  } catch (e) {
+    showFeedback('clipboard copy failed', true);
+  }
+}
+
+function renderClients(clients) {
+  const list = Array.isArray(clients) ? clients : [];
+  const sig = JSON.stringify(list.map(c => [c.client_id, c.client_name, c.source]));
+  if (sig === lastClientsSig) return;
+  lastClientsSig = sig;
+  document.getElementById('clientsLabel').textContent = 'paired clients (' + list.length + ')';
+  const tb = document.getElementById('clientsBody');
+  if (!list.length) {
+    tb.innerHTML = '<tr><td class="empty">no paired clients</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(c => {
+    const label = c.client_name ? c.client_name + ' (' + c.client_id + ')' : c.client_id;
+    const actionLabel = c.source === 'static' ? 'clear tokens' : 'revoke';
+    return '<tr>' +
+      '<td class="c-name">' + esc(label) + '</td>' +
+      '<td class="c-src">' + esc(c.source || '-') + '</td>' +
+      '<td class="c-act"><button class="danger" data-cid="' + esc(c.client_id) + '" onclick="revokeClient(this.dataset.cid)">' + actionLabel + '</button></td>' +
+    '</tr>';
+  }).join('');
 }
 
 function renderAudit() {
@@ -575,6 +743,9 @@ function renderAudit() {
     (e.args || '').toLowerCase().includes(q) ||
     (e.error || '').toLowerCase().includes(q)
   ) : rows;
+  const sig = q + '|' + list.length + '|' + (list.length ? [list[0].ts, list[0].tool, list[0].duration_ms, list[0].ok, list[list.length - 1].ts, list[list.length - 1].tool].join('|') : '');
+  if (sig === lastAuditSig) return;
+  lastAuditSig = sig;
   document.getElementById('logLabel').textContent = 'activity (' + list.length + ')';
   const tb = document.getElementById('auditBody');
   if (!list.length) {
@@ -600,30 +771,100 @@ async function refresh() {
   if (document.hidden) return;
   try {
     const res = await fetch('/api/status', { headers: {'X-Requested-With':'gemini-pc-mcp'} });
-    if (!res.ok) return;
+    if (!res.ok) {
+      setOffline(true);
+      return;
+    }
     const d = await res.json();
+    setOffline(false);
     paused = !!d.paused;
+    document.getElementById('ver').textContent = d.version ? 'v' + String(d.version).replace(/^v/, '') : '';
     const st = document.getElementById('status');
     st.textContent = paused ? 'paused' : 'running';
     st.className = 'status' + (paused ? ' paused' : '');
     document.getElementById('pauseBtn').textContent = paused ? 'resume' : 'pause';
-    document.getElementById('mcpUrl').textContent = d.mcp_url || 'localhost only';
-    document.getElementById('pin').textContent = d.pairing_pin || '-';
+
+    const urlText = d.mcp_url || 'localhost only';
+    document.getElementById('mcpUrl').textContent = urlText;
+    const canCopyUrl = !PLACEHOLDERS.has(urlText);
+    const cUrl = document.getElementById('cUrl');
+    cUrl.hidden = !canCopyUrl;
+    cUrl.disabled = !canCopyUrl;
+
+    const pinText = d.pairing_pin || '-';
+    document.getElementById('pin').textContent = pinText;
+    const canCopyPin = !PLACEHOLDERS.has(pinText);
+    const cPin = document.getElementById('cPin');
+    cPin.hidden = !canCopyPin;
+    cPin.disabled = !canCopyPin;
+
     document.getElementById('meta').textContent =
       (d.profile || '-') + '  /  ' + (d.clients_count || 0) + ' clients  /  ' + (d.access_tokens || 0) + ' active tokens';
+    renderClients(d.clients);
     rows = (d.recent_audit || []).slice().reverse();
     renderAudit();
-  } catch (e) {}
+  } catch (e) {
+    setOffline(true);
+  }
 }
 
 async function togglePause() {
-  const res = await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'}, body: JSON.stringify({ paused: !paused }) });
-  if (res.ok) refresh();
+  if (offline) return;
+  try {
+    const target = !paused;
+    const res = await fetch('/api/pause', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'},
+      body: JSON.stringify({ paused: target })
+    });
+    if (!res.ok) {
+      showFeedback('failed to update pause state (HTTP ' + res.status + ')', true);
+      return;
+    }
+    showFeedback(target ? 'remote access paused' : 'remote access resumed', false);
+    refresh();
+  } catch (e) {
+    setOffline(true);
+    showFeedback('daemon unreachable while toggling pause', true);
+  }
 }
+
 async function revokeAll() {
+  if (offline) return;
   if (!confirm('Revoke all paired clients and tokens?')) return;
-  const res = await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
-  if (res.ok) refresh();
+  try {
+    const res = await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
+    if (!res.ok) {
+      showFeedback('failed to revoke clients (HTTP ' + res.status + ')', true);
+      return;
+    }
+    showFeedback('all clients and tokens revoked', false);
+    refresh();
+  } catch (e) {
+    setOffline(true);
+    showFeedback('daemon unreachable while revoking', true);
+  }
+}
+
+async function revokeClient(clientId) {
+  if (offline || !clientId) return;
+  if (!confirm('Revoke access for ' + clientId + '?')) return;
+  try {
+    const res = await fetch('/api/revoke', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'},
+      body: JSON.stringify({ client_id: clientId })
+    });
+    if (!res.ok) {
+      showFeedback('failed to revoke client (HTTP ' + res.status + ')', true);
+      return;
+    }
+    showFeedback('revoked ' + clientId, false);
+    refresh();
+  } catch (e) {
+    setOffline(true);
+    showFeedback('daemon unreachable while revoking client', true);
+  }
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 refresh();

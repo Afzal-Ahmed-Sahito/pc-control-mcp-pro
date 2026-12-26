@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +51,7 @@ func (c *captureState) mapScreenshotCoord(x, y int) (int, int, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.last == nil {
-		return 0, 0, errors.New("no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=physical")
+		return 0, 0, errors.New("no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=desktop")
 	}
 	px := c.last.OriginX + int(math.Round(float64(x)*c.last.ScaleX))
 	py := c.last.OriginY + int(math.Round(float64(y)*c.last.ScaleY))
@@ -96,8 +97,54 @@ func trackTempScreenshot(path string) {
 	tempScreenshotTracker.mu.Unlock()
 }
 
+func cleanupTempScreenshots() {
+	tempScreenshotTracker.mu.Lock()
+	entries := tempScreenshotTracker.entries
+	tempScreenshotTracker.entries = nil
+	tempScreenshotTracker.mu.Unlock()
+
+	for _, e := range entries {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		if err := os.Remove(e.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove tracked screenshot temporary file %q: %v", e.path, err)
+		}
+	}
+}
+
+func sweepStaleTempScreenshots(dir string, maxAge time.Duration) {
+	if dir == "" || maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "gemini-pc-screen-") || !strings.HasSuffix(name, ".jpg") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 // Register adds all screen vision, mouse, keyboard, batch automation, and UI automation tools.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
+	sweepStaleTempScreenshots(os.TempDir(), tempScreenshotTTL)
+	deps.Registry.RegisterCleanup(cleanupTempScreenshots)
+
 	state := &captureState{}
 	registerScreenInfo(srv, deps)
 	registerScreenCapture(srv, deps, state)
@@ -133,7 +180,7 @@ func registerScreenInfo(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type screenCaptureInput struct {
-	DisplayIndex *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop across all monitors)"`
+	DisplayIndex *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop across all monitors; -2 = monitor containing the active foreground window)"`
 	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional specific window handle (from window_list) to capture"`
 	RegionX      int    `json:"region_x,omitempty" jsonschema:"Optional crop region X in physical pixels"`
 	RegionY      int    `json:"region_y,omitempty" jsonschema:"Optional crop region Y in physical pixels"`
@@ -157,6 +204,9 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 	}, func(ctx context.Context, in screenCaptureInput) (*mcp.CallToolResult, error) {
 		if in.SaveTemp && tools.IsReadOnlyBatch(ctx) {
 			return nil, errors.New("save_temp=true is not allowed inside batch_read; call screen_capture directly or via batch")
+		}
+		if (in.RegionW != 0 || in.RegionH != 0) && (in.RegionW <= 0 || in.RegionH <= 0) {
+			return nil, fmt.Errorf("invalid crop region %dx%d: both region_w and region_h must be > 0", in.RegionW, in.RegionH)
 		}
 		displayIdx := 0
 		if in.DisplayIndex != nil {
@@ -311,6 +361,15 @@ func parseCoordSpace(raw string) (useScreenshot bool, err error) {
 	}
 }
 
+func validateMouseButton(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "left", "right", "middle":
+		return nil
+	default:
+		return fmt.Errorf("unsupported mouse button %q (use left, right, or middle)", raw)
+	}
+}
+
 type mouseActionInput struct {
 	Action     string `json:"action" jsonschema:"Mouse action: move, click, double_click, right_click, middle_click, down, up, drag, or scroll"`
 	X          int    `json:"x,omitempty" jsonschema:"Target X coordinate"`
@@ -319,7 +378,7 @@ type mouseActionInput struct {
 	EndY       int    `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
 	Button     string `json:"button,omitempty" jsonschema:"Mouse button for down/up/drag: left (default), right, or middle"`
 	Delta      int    `json:"delta,omitempty" jsonschema:"Wheel scroll notches (positive = scroll up, negative = scroll down, default -3)"`
-	CoordSpace string `json:"coord_space,omitempty" jsonschema:"Coordinate space: desktop (default) or screenshot (auto-mapped from last screen_capture)"`
+	CoordSpace string `json:"coord_space,omitempty" jsonschema:"Coordinate space: desktop (default; physical accepted as alias) or screenshot (auto-mapped from last screen_capture)"`
 }
 
 type mouseActionOutput struct {
@@ -333,13 +392,16 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "mouse_action",
 		Title:       "Perform Mouse Action",
-		Description: "Move the mouse, click, double-click, right-click, drag, or scroll on the host desktop. Use coord_space=physical for ui_inspect coordinates or coord_space=screenshot for coordinates read from the last screen_capture.",
+		Description: "Move the mouse, click, double-click, right-click, middle-click, drag, or scroll on the host desktop. Use coord_space=desktop (physical accepted as alias) for ui_inspect coordinates or coord_space=screenshot for coordinates read from the last screen_capture.",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in mouseActionInput) (mouseActionOutput, error) {
+		if err := validateMouseButton(in.Button); err != nil {
+			return mouseActionOutput{}, err
+		}
 		useScreenshot, err := parseCoordSpace(in.CoordSpace)
 		if err != nil {
 			return mouseActionOutput{}, err
@@ -417,20 +479,20 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type batchStep struct {
-	Type         string   `json:"type" jsonschema:"Step type: move, click, double_click, right_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, or sleep"`
+	Type         string   `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
 	X            int      `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
 	Y            int      `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
 	EndX         int      `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
 	EndY         int      `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
 	Delta        int      `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll)"`
-	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default) or screenshot coordinates"`
+	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default; physical accepted as alias) or screenshot coordinates"`
 	Name         string   `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click and ui_wait)"`
 	ControlType  string   `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_wait (e.g. Button, Edit, MenuItem, TabItem)"`
 	WindowHandle uint64   `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_wait"`
 	Text         string   `json:"text,omitempty" jsonschema:"Text to type (for type_text)"`
-	Key          string   `json:"key,omitempty" jsonschema:"Key name (for key_press)"`
+	Key          string   `json:"key,omitempty" jsonschema:"Key name (for key_press, key_down, key_up)"`
 	Keys         []string `json:"keys,omitempty" jsonschema:"Key combination (for key_combo)"`
-	Ms           int      `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep max 10000; for ui_wait timeout default 5000 max 15000)"`
+	Ms           int      `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep/wait max 10000; for ui_wait timeout default 5000 max 15000)"`
 }
 
 type guiBatchInput struct {
@@ -438,11 +500,13 @@ type guiBatchInput struct {
 	StepDelayMs  int         `json:"step_delay_ms,omitempty" jsonschema:"Optional pause in milliseconds between steps (default 80, max 2000)"`
 	CaptureAfter bool        `json:"capture_after,omitempty" jsonschema:"If true, capture and return a screenshot after the batch finishes (defaults to the active window's monitor)"`
 	WindowHandle uint64      `json:"window_handle,omitempty" jsonschema:"Optional window handle to capture when capture_after=true"`
-	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors; omit to capture the active window's monitor)"`
+	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors, -2=active window's monitor; omit to default to -2)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
 	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR on the capture_after screenshot"`
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
+
+const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
 
 func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 	for idx, step := range actions {
@@ -455,15 +519,28 @@ func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 				return fmt.Errorf("step %d: %w", idx+1, err)
 			}
 			if useScreenshot && !state.hasLast() {
-				return fmt.Errorf("step %d: no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=physical", idx+1)
+				return fmt.Errorf("step %d: no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=desktop", idx+1)
 			}
 		case "ui_click", "ui_wait":
 			if strings.TrimSpace(step.Name) == "" {
 				return fmt.Errorf("step %d (%s): element name is required", idx+1, kind)
 			}
-		case "type_text", "key_press", "key_combo", "key_down", "key_up":
+		case "type_text":
+		case "key_press", "key_down", "key_up":
+			if err := platform.ValidateKeyName(step.Key); err != nil {
+				return fmt.Errorf("step %d (%s): %w", idx+1, kind, err)
+			}
+		case "key_combo":
+			if len(step.Keys) == 0 {
+				return fmt.Errorf("step %d (key_combo): keys list is required", idx+1)
+			}
+			for _, k := range step.Keys {
+				if err := platform.ValidateKeyName(k); err != nil {
+					return fmt.Errorf("step %d (key_combo): %w", idx+1, err)
+				}
+			}
 		default:
-			return fmt.Errorf("step %d: unsupported action type %q", idx+1, step.Type)
+			return fmt.Errorf("step %d: unsupported action type %q (use %s)", idx+1, step.Type, validGUIBatchStepTypes)
 		}
 	}
 	return nil
@@ -633,7 +710,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					return nil, fmt.Errorf("step %d (%s): %w", idx+1, kind, err)
 				}
 			default:
-				return nil, fmt.Errorf("step %d: unsupported action type %q", idx+1, step.Type)
+				return nil, fmt.Errorf("step %d: unsupported action type %q (use %s)", idx+1, step.Type, validGUIBatchStepTypes)
 			}
 
 			if idx < len(in.Actions)-1 && kind != "sleep" && kind != "wait" {
@@ -784,10 +861,6 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		if strings.TrimSpace(in.Name) == "" {
 			return uiClickOutput{}, errors.New("name is required")
 		}
-		el, err := findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
-		if err != nil {
-			return uiClickOutput{}, err
-		}
 		act := strings.ToLower(strings.TrimSpace(in.Action))
 		if act == "" {
 			act = "click"
@@ -796,6 +869,10 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		case "click", "double_click", "right_click":
 		default:
 			return uiClickOutput{}, fmt.Errorf("unsupported ui_click action %q (use click, double_click, or right_click)", in.Action)
+		}
+		el, err := findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+		if err != nil {
+			return uiClickOutput{}, err
 		}
 		if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
 			Action: act,

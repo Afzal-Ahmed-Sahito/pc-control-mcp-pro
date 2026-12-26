@@ -191,33 +191,75 @@ func enumerateDisplays() ([]DisplayInfo, error) {
 	return displays, nil
 }
 
-// Pool of *image.RGBA buffers reused across screenshots to avoid multi-MB GC churn.
-const maxPooledRGBABytes = 16 << 20
+// Pools of YCbCr frame buffers and JPEG output buffers reused across screenshots
+// to avoid multi-MB GC churn and single-threaded RGBA->YCbCr conversion inside image/jpeg.
+const (
+	maxPooledYCbCrBytes = 12 << 20
+	maxPooledJPEGBytes  = 4 << 20
+)
 
-var rgbaPool = sync.Pool{
+var ycbcrPool = sync.Pool{
 	New: func() any {
-		return &image.RGBA{}
+		return &image.YCbCr{SubsampleRatio: image.YCbCrSubsampleRatio420}
 	},
 }
 
-func acquireRGBA(w, h int) *image.RGBA {
-	img := rgbaPool.Get().(*image.RGBA)
-	need := w * h * 4
-	if cap(img.Pix) < need {
-		img.Pix = make([]byte, need)
+func acquireYCbCr(w, h int) *image.YCbCr {
+	img := ycbcrPool.Get().(*image.YCbCr)
+	cw := (w + 1) / 2
+	ch := (h + 1) / 2
+	yLen := w * h
+	cLen := cw * ch
+	if cap(img.Y) < yLen {
+		img.Y = make([]byte, yLen)
 	} else {
-		img.Pix = img.Pix[:need]
+		img.Y = img.Y[:yLen]
 	}
-	img.Stride = w * 4
+	if cap(img.Cb) < cLen {
+		img.Cb = make([]byte, cLen)
+	} else {
+		img.Cb = img.Cb[:cLen]
+	}
+	if cap(img.Cr) < cLen {
+		img.Cr = make([]byte, cLen)
+	} else {
+		img.Cr = img.Cr[:cLen]
+	}
+	img.YStride = w
+	img.CStride = cw
+	img.SubsampleRatio = image.YCbCrSubsampleRatio420
 	img.Rect = image.Rect(0, 0, w, h)
 	return img
 }
 
-func releaseRGBA(img *image.RGBA) {
-	if img == nil || cap(img.Pix) > maxPooledRGBABytes {
+func releaseYCbCr(img *image.YCbCr) {
+	if img == nil || cap(img.Y)+cap(img.Cb)+cap(img.Cr) > maxPooledYCbCrBytes {
 		return
 	}
-	rgbaPool.Put(img)
+	ycbcrPool.Put(img)
+}
+
+var jpegBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 256*1024))
+	},
+}
+
+func acquireJPEGBuf(hint int) *bytes.Buffer {
+	buf := jpegBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if buf.Cap() < hint {
+		buf.Grow(hint)
+	}
+	return buf
+}
+
+func releaseJPEGBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledJPEGBytes {
+		return
+	}
+	buf.Reset()
+	jpegBufPool.Put(buf)
 }
 
 // captureCache reuses a single memory DC and top-down 32-bit DIB section across captures
@@ -303,9 +345,10 @@ func (c *captureCache) ensureDIBLocked(screenDC uintptr, w, h int) error {
 	return nil
 }
 
-// captureScaled captures into the cached DIB and converts directly from BGRX into a
-// pooled RGBA image at target dimensions (dstW x dstH), avoiding any full-res RGBA copy.
-func (c *captureCache) captureScaled(w, h, dstW, dstH int, draw func(screenDC, memDC uintptr) error) (*image.RGBA, error) {
+// captureScaledYCbCr captures into the cached DIB and converts directly from BGRX into a
+// pooled 4:2:0 YCbCr image at target dimensions (dstW x dstH), avoiding any full-res RGBA copy
+// and letting jpeg.Encode skip its single-threaded RGBA->YCbCr pass.
+func (c *captureCache) captureScaledYCbCr(w, h, dstW, dstH int, draw func(screenDC, memDC uintptr) error) (*image.YCbCr, error) {
 	if w <= 0 || h <= 0 || w > maxCapturePixels/h {
 		return nil, fmt.Errorf("invalid capture size %dx%d: expected positive dimensions up to %d pixels total", w, h, maxCapturePixels)
 	}
@@ -334,11 +377,11 @@ func (c *captureCache) captureScaled(w, h, dstW, dstH int, draw func(screenDC, m
 	}
 
 	src := unsafe.Slice((*byte)(c.bits), w*h*4)
-	dst := acquireRGBA(dstW, dstH)
+	dst := acquireYCbCr(dstW, dstH)
 	if dstW != w || dstH != h {
-		resizeBilinearBGRX(src, w, h, dstW, dstH, dst)
+		resizeBilinearBGRXToYCbCr(src, w, h, dstW, dstH, dst)
 	} else {
-		copyBGRXToRGBA(src, w, h, dst)
+		copyBGRXToYCbCr(src, w, h, dst)
 	}
 	return dst, nil
 }
@@ -350,6 +393,9 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if (opts.RegionW != 0 || opts.RegionH != 0) && (opts.RegionW <= 0 || opts.RegionH <= 0) {
+		return nil, fmt.Errorf("invalid crop region %dx%d: both region_w and region_h must be > 0", opts.RegionW, opts.RegionH)
 	}
 
 	maxW := opts.MaxWidth
@@ -481,11 +527,11 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 		}
 	}
 
-	finalImg, err := b.capture.captureScaled(srcW, srcH, dstW, dstH, draw)
+	finalImg, err := b.capture.captureScaledYCbCr(srcW, srcH, dstW, dstH, draw)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseRGBA(finalImg)
+	defer releaseYCbCr(finalImg)
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -496,14 +542,16 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 	imgW := finalImg.Bounds().Dx()
 	imgH := finalImg.Bounds().Dy()
 
-	var buf bytes.Buffer
-	buf.Grow(max(imgW*imgH/8, 16*1024))
-	if err := jpeg.Encode(&buf, finalImg, &jpeg.Options{Quality: quality}); err != nil {
+	buf := acquireJPEGBuf(max(imgW*imgH/8, 16*1024))
+	defer releaseJPEGBuf(buf)
+	if err := jpeg.Encode(buf, finalImg, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, fmt.Errorf("jpeg encode: %w", err)
 	}
+	outJPEG := make([]byte, buf.Len())
+	copy(outJPEG, buf.Bytes())
 
 	return &ScreenCaptureResult{
-		JPEG:         buf.Bytes(),
+		JPEG:         outJPEG,
 		MIMEType:     "image/jpeg",
 		ImageWidth:   imgW,
 		ImageHeight:  imgH,

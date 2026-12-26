@@ -232,16 +232,88 @@ func cleanUIAText(s string) string {
 	return b.String()
 }
 
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
 // normalizeUIAQuery matches the PowerShell worker's query normalization:
 // lowercase, smart quotes -> ASCII quotes, collapsed whitespace.
+// Uses a zero-alloc fast path for already-normalized ASCII strings.
 func normalizeUIAQuery(s string) string {
+	start := 0
+	end := len(s)
+	for start < end && isASCIIWhitespace(s[start]) {
+		start++
+	}
+	for end > start && isASCIIWhitespace(s[end-1]) {
+		end--
+	}
+	if start == end {
+		return ""
+	}
+	s = s[start:end]
+
+	hasNonASCII := false
+	needsTransform := false
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+			needsTransform = true
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			needsTransform = true
+			prevSpace = false
+			continue
+		}
+		if c == ' ' {
+			if prevSpace {
+				needsTransform = true
+			}
+			prevSpace = true
+			continue
+		}
+		if isASCIIWhitespace(c) {
+			needsTransform = true
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+	}
+	if !needsTransform {
+		return s
+	}
+
+	if !hasNonASCII {
+		buf := make([]byte, 0, len(s))
+		prevSpace = false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if isASCIIWhitespace(c) {
+				if !prevSpace && len(buf) > 0 {
+					buf = append(buf, ' ')
+					prevSpace = true
+				}
+				continue
+			}
+			prevSpace = false
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf = append(buf, c)
+		}
+		return string(buf)
+	}
+
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	prevSpace := false
+	prevSpace = false
 	for _, r := range s {
 		switch r {
 		case '\u2018', '\u2019':
@@ -319,7 +391,13 @@ func (w *comUIAWorker) warmup() error {
 	return w.ensureStarted()
 }
 
+const comUIACloseTimeout = 2 * time.Second
+
 func (w *comUIAWorker) close() {
+	w.closeWithTimeout(comUIACloseTimeout)
+}
+
+func (w *comUIAWorker) closeWithTimeout(timeout time.Duration) {
 	w.mu.Lock()
 	w.closed = true
 	stopCh := w.stopCh
@@ -333,7 +411,16 @@ func (w *comUIAWorker) close() {
 		close(stopCh)
 	}
 	if doneCh != nil {
-		<-doneCh
+		if timeout <= 0 {
+			<-doneCh
+			return
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-doneCh:
+		case <-timer.C:
+		}
 	}
 }
 
@@ -567,20 +654,29 @@ func (s *comUIASession) inspect(hwnd uintptr, maxElements int, interactiveOnly b
 			continue
 		}
 
-		var nameBSTR, aidBSTR *uint16
+		var nameBSTR *uint16
 		_, _, _ = syscall.SyscallN(el.vtbl[vtblElemGetCachedName], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&nameBSTR)))
-		_, _, _ = syscall.SyscallN(el.vtbl[vtblElemGetCachedAutomationID], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&aidBSTR)))
 		name := cleanUIAText(readAndFreeBSTR(nameBSTR))
-		aid := cleanUIAText(readAndFreeBSTR(aidBSTR))
 
+		var aid string
 		if qNorm != "" {
-			if !strings.Contains(normalizeUIAQuery(name), qNorm) && !strings.Contains(normalizeUIAQuery(aid), qNorm) {
+			if !strings.Contains(normalizeUIAQuery(name), qNorm) {
+				var aidBSTR *uint16
+				_, _, _ = syscall.SyscallN(el.vtbl[vtblElemGetCachedAutomationID], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&aidBSTR)))
+				aid = cleanUIAText(readAndFreeBSTR(aidBSTR))
+				if !strings.Contains(normalizeUIAQuery(aid), qNorm) {
+					comRelease(el)
+					continue
+				}
+			}
+		} else {
+			var aidBSTR *uint16
+			_, _, _ = syscall.SyscallN(el.vtbl[vtblElemGetCachedAutomationID], uintptr(unsafe.Pointer(el)), uintptr(unsafe.Pointer(&aidBSTR)))
+			aid = cleanUIAText(readAndFreeBSTR(aidBSTR))
+			if !interactiveOnly && name == "" && aid == "" {
 				comRelease(el)
 				continue
 			}
-		} else if !interactiveOnly && name == "" && aid == "" {
-			comRelease(el)
-			continue
 		}
 
 		var ctID int32

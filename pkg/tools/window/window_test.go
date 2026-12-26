@@ -178,3 +178,49 @@ func TestAppLaunchSecurityHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowEmptySliceEnumAndFileURICoverage(t *testing.T) {
+	sess, plat, _ := newTestWindowClient(t, nil)
+	plat.windows = nil
+
+	// window_list must return [] instead of null when 0 windows match.
+	res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "window_list", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("window_list failed: err=%v res=%+v", err, res)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, `"windows":[]`) {
+		t.Fatalf("expected empty JSON array for windows, got %s", text)
+	}
+
+	// window_manage rejects invalid enum action.
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "window_manage",
+		Arguments: map[string]any{"handle": 42, "action": "explode"},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatal("expected invalid window_manage action to be rejected")
+	}
+
+	// Empty app_launch target fails.
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "app_launch",
+		Arguments: map[string]any{"target": "   "},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected empty app_launch target to fail, err=%v res=%+v", err, res)
+	}
+
+	// fileURIToLocalPath edge cases.
+	if _, err := fileURIToLocalPath("://bad"); err == nil {
+		t.Fatal("expected invalid file URI to fail")
+	}
+	if p, err := fileURIToLocalPath("file://localhost/tmp/test.txt"); err != nil || p == "" {
+		t.Fatalf("file://localhost URI failed: p=%q err=%v", p, err)
+	}
+	if runtime.GOOS == "windows" {
+		if p, err := fileURIToLocalPath("file://evil.example/share/x.txt"); err != nil || !strings.HasPrefix(p, `\\evil.example\`) {
+			t.Fatalf("expected Windows remote file URI to convert to UNC, got p=%q err=%v", p, err)
+		}
+	}
+}

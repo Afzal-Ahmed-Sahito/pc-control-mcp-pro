@@ -33,6 +33,8 @@ type interactiveSession struct {
 	id        string
 	shellName string
 	cmd       *exec.Cmd
+	tree      *processTree
+	closeCh   chan struct{}
 	doneCh    chan struct{}
 
 	stdinMu    sync.Mutex
@@ -145,20 +147,88 @@ func (s *interactiveSession) close() error {
 	}
 	s.stdinMu.Unlock()
 
+	if !alreadyClosed && s.closeCh != nil {
+		close(s.closeCh)
+	}
+	if s.tree != nil {
+		s.tree.Kill()
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
+	}
+	if s.doneCh != nil {
+		select {
+		case <-s.doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if s.tree != nil {
+		s.tree.Close()
 	}
 	return nil
 }
 
 type sessionManager struct {
-	mu       sync.Mutex
-	starting int
-	sessions map[string]*interactiveSession
+	mu         sync.Mutex
+	starting   int
+	sessions   map[string]*interactiveSession
+	stopReaper chan struct{}
+	reaperDone chan struct{}
+	reapOnce   sync.Once
 }
 
 func newSessionManager() *sessionManager {
 	return &sessionManager{sessions: make(map[string]*interactiveSession)}
+}
+
+func (m *sessionManager) startReaper(interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	m.mu.Lock()
+	if m.stopReaper != nil {
+		m.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	m.stopReaper = stopCh
+	m.reaperDone = doneCh
+	m.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case now := <-ticker.C:
+				m.mu.Lock()
+				reaped := m.reapLocked(now, false)
+				m.mu.Unlock()
+				for _, s := range reaped {
+					_ = s.close()
+				}
+			}
+		}
+	}()
+}
+
+func (m *sessionManager) stopReaperLoop() {
+	m.reapOnce.Do(func() {
+		m.mu.Lock()
+		stopCh := m.stopReaper
+		doneCh := m.reaperDone
+		m.mu.Unlock()
+		if stopCh != nil {
+			close(stopCh)
+			if doneCh != nil {
+				<-doneCh
+			}
+		}
+	})
 }
 
 // reapLocked removes expired exited sessions and idle sessions. When forceExited is true,
@@ -186,6 +256,7 @@ func (m *sessionManager) reapLocked(now time.Time, forceExited bool) []*interact
 }
 
 func (m *sessionManager) closeAll() {
+	m.stopReaperLoop()
 	m.mu.Lock()
 	all := make([]*interactiveSession, 0, len(m.sessions))
 	for id, sess := range m.sessions {
@@ -200,13 +271,15 @@ func (m *sessionManager) closeAll() {
 
 func registerInteractiveSessions(srv *mcp.Server, deps tools.Dependencies) {
 	mgr := newSessionManager()
+	mgr.startReaper(time.Minute)
+	deps.Registry.RegisterCleanup(mgr.closeAll)
 	registerSessionStart(srv, deps, mgr)
 	registerSessionSend(srv, deps, mgr)
 	registerSessionClose(srv, deps, mgr)
 }
 
 type sessionStartInput struct {
-	Shell string `json:"shell,omitempty" jsonschema:"Shell to spawn: powershell (default on Windows), pwsh, cmd, or sh"`
+	Shell string `json:"shell,omitempty" jsonschema:"Optional shell: powershell, pwsh, cmd, or sh on Windows (default prefers pwsh if installed, else powershell); sh (default), bash, or zsh on Unix"`
 	Cwd   string `json:"cwd,omitempty" jsonschema:"Optional starting working directory"`
 }
 
@@ -221,6 +294,9 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		Name:        "shell_session_start",
 		Title:       "Start Interactive Shell Session",
 		Description: "Start a persistent interactive shell session that preserves working directory, environment variables, virtualenvs, and long-running background processes across multiple commands.",
+		InputSchema: tools.InputSchemaWithEnums[sessionStartInput](map[string][]any{
+			"shell": {"powershell", "pwsh", "cmd", "sh", "bash", "zsh"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
@@ -231,6 +307,11 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			if err := deps.Policy.CheckPath(in.Cwd, false); err != nil {
 				return sessionStartOutput{}, err
 			}
+		}
+
+		bin, args, err := resolveInteractiveShell(in.Shell)
+		if err != nil {
+			return sessionStartOutput{}, err
 		}
 
 		// Reserve slot atomically under lock so concurrent starts cannot exceed the cap.
@@ -263,9 +344,8 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			}
 		}()
 
-		bin, args := resolveInteractiveShell(in.Shell)
 		cmd := exec.Command(bin, args...)
-		hideWindow(cmd)
+		configureProcessTree(cmd)
 		if in.Cwd != "" {
 			cmd.Dir = in.Cwd
 		}
@@ -287,6 +367,7 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 		if err := cmd.Start(); err != nil {
 			return sessionStartOutput{}, fmt.Errorf("start shell %q: %w", bin, err)
 		}
+		tree := attachProcessTree(cmd)
 
 		var idBytes [6]byte
 		_, _ = rand.Read(idBytes[:])
@@ -296,7 +377,9 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			id:         id,
 			shellName:  bin,
 			cmd:        cmd,
+			tree:       tree,
 			stdin:      stdin,
+			closeCh:    make(chan struct{}),
 			doneCh:     make(chan struct{}),
 			lastActive: time.Now(),
 		}
@@ -310,11 +393,34 @@ func registerSessionStart(srv *mcp.Server, deps tools.Dependencies, mgr *session
 			defer pumps.Done()
 			sess.pump(stderr)
 		}()
+		pumpsDone := make(chan struct{})
 		go func() {
-			// Let both output readers reach EOF before cmd.Wait closes the pipes,
-			// so final output is never lost and no send sees partial output.
 			pumps.Wait()
+			close(pumpsDone)
+		}()
+		go func() {
+			// Normal exit: wait for both output readers to reach EOF before cmd.Wait
+			// closes the pipes so final output is never lost.
+			// Explicit close(): bound waiting on pumps and force-close pipes if any
+			// external process inherited a handle so goroutines and OS handles never leak.
+			select {
+			case <-pumpsDone:
+			case <-sess.closeCh:
+				select {
+				case <-pumpsDone:
+				case <-time.After(500 * time.Millisecond):
+					_ = stdout.Close()
+					_ = stderr.Close()
+					select {
+					case <-pumpsDone:
+					case <-time.After(500 * time.Millisecond):
+					}
+				}
+			}
 			_ = cmd.Wait()
+			if sess.tree != nil {
+				sess.tree.Close()
+			}
 			sess.mu.Lock()
 			sess.exited = true
 			sess.exitedAt = time.Now()
@@ -451,30 +557,46 @@ func registerSessionClose(srv *mcp.Server, deps tools.Dependencies, mgr *session
 	})
 }
 
-func resolveInteractiveShell(requested string) (string, []string) {
+func resolveInteractiveShell(requested string) (string, []string, error) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if runtime.GOOS == "windows" {
 		switch req {
-		case "cmd", "cmd.exe":
-			return resolveSystemShellBinary("cmd.exe"), []string{"/Q"}
-		case "pwsh":
+		case "":
 			if p := lookPwsh(); p != "" {
-				return p, []string{"-NoLogo", "-NoProfile", "-Command", "-"}
+				return p, []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
 			}
-			return resolveSystemShellBinary("powershell.exe"), []string{"-NoLogo", "-NoProfile", "-Command", "-"}
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
+		case "powershell", "powershell.exe":
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
+		case "pwsh", "pwsh.exe":
+			if p := lookPwsh(); p != "" {
+				return p, []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
+			}
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
+		case "cmd", "cmd.exe":
+			return resolveSystemShellBinary("cmd.exe"), []string{"/Q"}, nil
+		case "sh":
+			if p, err := exec.LookPath("sh"); err == nil && p != "" {
+				return p, nil, nil
+			}
+			return "", nil, errors.New(`shell "sh" is not available on Windows (not found on PATH); use powershell, pwsh, or cmd`)
 		default:
-			if p := lookPwsh(); p != "" && req == "" {
-				return p, []string{"-NoLogo", "-NoProfile", "-Command", "-"}
-			}
-			return resolveSystemShellBinary("powershell.exe"), []string{"-NoLogo", "-NoProfile", "-Command", "-"}
+			return "", nil, fmt.Errorf("unsupported shell %q on Windows; allowed: powershell, pwsh, cmd, or sh (if installed)", requested)
 		}
 	}
 	switch req {
+	case "", "sh":
+		return "sh", nil, nil
 	case "bash":
-		return "bash", nil
+		return "bash", nil, nil
 	case "zsh":
-		return "zsh", nil
+		return "zsh", nil, nil
+	case "pwsh":
+		if p := lookPwsh(); p != "" {
+			return p, []string{"-NoLogo", "-NoProfile", "-Command", "-"}, nil
+		}
+		return "", nil, errors.New(`shell "pwsh" is not installed or not on PATH; use sh, bash, or zsh`)
 	default:
-		return "sh", nil
+		return "", nil, fmt.Errorf("unsupported shell %q; allowed: sh, bash, zsh, or pwsh", requested)
 	}
 }

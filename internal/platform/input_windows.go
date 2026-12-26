@@ -15,8 +15,14 @@ import (
 )
 
 var (
-	procSendInput    = user32.NewProc("SendInput")
-	procGetCursorPos = user32.NewProc("GetCursorPos")
+	procSendInput           = user32.NewProc("SendInput")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSendMessageTimeoutW = user32.NewProc("SendMessageTimeoutW")
+	procGetGUIThreadInfo    = user32.NewProc("GetGUIThreadInfo")
+	procGetKeyboardLayout   = user32.NewProc("GetKeyboardLayout")
+	procVkKeyScanExW        = user32.NewProc("VkKeyScanExW")
+	procMapVirtualKeyExW    = user32.NewProc("MapVirtualKeyExW")
+	procGetKeyState         = user32.NewProc("GetKeyState")
 )
 
 type cursorPoint struct {
@@ -44,7 +50,26 @@ const (
 	keyEventFExtendedKey = 0x0001
 	keyEventFKeyUp       = 0x0002
 	keyEventFUnicode     = 0x0004
+
+	wmNull          = 0x0000
+	smtoAbortIfHung = 0x0002
+	mapVKVKToVSC    = 0
+	vkLShift        = 0xA0
+	vkCapital       = 0x14
 )
+
+// Exact 64-bit Win32 GUITHREADINFO struct layout (72 bytes on amd64/arm64).
+type guiThreadInfo struct {
+	CBSize        uint32
+	Flags         uint32
+	HwndActive    uintptr
+	HwndFocus     uintptr
+	HwndCapture   uintptr
+	HwndMenuOwner uintptr
+	HwndMoveSize  uintptr
+	HwndCaret     uintptr
+	RCCaret       winRect
+}
 
 // Exact 64-bit Win32 INPUT struct layouts (40 bytes each on amd64/arm64).
 type mouseInput struct {
@@ -81,6 +106,10 @@ type winKeybdInput struct {
 
 // MouseAction executes mouse movement, clicks, drags, or wheel scrolling in physical desktop coordinates.
 func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest) error {
+	downFlag, upFlag, err := mouseButtonFlags(req.Button)
+	if err != nil {
+		return err
+	}
 	smooth := b.smoothMouse.Load()
 	moveTo := func(x, y int) error {
 		if smooth {
@@ -158,7 +187,6 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		downFlag, _ := mouseButtonFlags(req.Button)
 		return sendMouseFlags(downFlag, 0)
 	case "up":
 		if err := moveTo(req.X, req.Y); err != nil {
@@ -167,10 +195,8 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, upFlag := mouseButtonFlags(req.Button)
 		return sendMouseFlags(upFlag, 0)
 	case "drag":
-		downFlag, upFlag := mouseButtonFlags(req.Button)
 		if err := moveTo(req.X, req.Y); err != nil {
 			return err
 		}
@@ -213,7 +239,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		}
 		return sendMouseFlags(mouseEventFWheel, uint32(int32(delta*wheelDelta)))
 	default:
-		return fmt.Errorf("unsupported mouse action %q", req.Action)
+		return fmt.Errorf("unsupported mouse action %q (use move, click, double_click, right_click, middle_click, down, up, drag, or scroll)", req.Action)
 	}
 }
 
@@ -273,14 +299,16 @@ func easeInOutCubic(t float64) float64 {
 	return 1 - math.Pow(-2*t+2, 3)/2
 }
 
-func mouseButtonFlags(button string) (down, up uint32) {
+func mouseButtonFlags(button string) (down, up uint32, err error) {
 	switch strings.ToLower(strings.TrimSpace(button)) {
+	case "", "left":
+		return mouseEventFLeftDown, mouseEventFLeftUp, nil
 	case "right":
-		return mouseEventFRightDown, mouseEventFRightUp
+		return mouseEventFRightDown, mouseEventFRightUp, nil
 	case "middle":
-		return mouseEventFMiddleDown, mouseEventFMiddleUp
+		return mouseEventFMiddleDown, mouseEventFMiddleUp, nil
 	default:
-		return mouseEventFLeftDown, mouseEventFLeftUp
+		return 0, 0, fmt.Errorf("unsupported mouse button %q (use left, right, or middle)", button)
 	}
 }
 
@@ -422,67 +450,211 @@ func (b *windowsBackend) KeyboardAction(ctx context.Context, req KeyboardActionR
 		}
 		return sendKeybdInputs(inputs)
 	default:
-		return fmt.Errorf("unsupported keyboard action %q", req.Action)
+		return fmt.Errorf("unsupported keyboard action %q (use type_text, key_press, key_combo, key_down, or key_up)", req.Action)
 	}
+}
+
+const (
+	asciiVKCharDelay    = 16 * time.Millisecond
+	shiftTransitionWait = 16 * time.Millisecond
+	unicodeCharDelay    = 28 * time.Millisecond
+	unicodeNewlineDelay = 80 * time.Millisecond
+	unicodeTabDelay     = 24 * time.Millisecond
+)
+
+// unicodeRuneStep encodes a single Unicode rune into one or two Win32 SendInput
+// keystroke pairs (2 events each) and its safe inter-unit pacing delay.
+// Sending each UTF-16 code unit (including each half of a non-BMP surrogate pair)
+// in its own SendInput call with foreground focus-window synchronization and safe pacing
+// prevents Windows 11 WinUI 3 / TSF (e.g. Notepad) from overwriting pending VK_PACKET scan codes.
+func unicodeRuneStep(r rune) (buf [4]winKeybdInput, count int, delay time.Duration) {
+	switch r {
+	case '\r':
+		return buf, 0, 0
+	case '\n':
+		buf[0] = makeKeyInput(0x0D, false, false)
+		buf[1] = makeKeyInput(0x0D, false, true)
+		return buf, 2, unicodeNewlineDelay
+	case '\t':
+		buf[0] = makeKeyInput(0x09, false, false)
+		buf[1] = makeKeyInput(0x09, false, true)
+		return buf, 2, unicodeTabDelay
+	default:
+		if r <= 0xFFFF {
+			u16 := uint16(r)
+			buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode}}
+			buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode | keyEventFKeyUp}}
+			return buf, 2, unicodeCharDelay
+		}
+		// Non-BMP character (e.g., emoji): encode both UTF-16 surrogate halves;
+		// sendUnicodeText sends buf[0:2] and buf[2:4] as paced separate SendInput calls
+		// so the low surrogate cannot overwrite the high surrogate in VK_PACKET state.
+		r1, r2 := utf16.EncodeRune(r)
+		u1, u2 := uint16(r1), uint16(r2)
+		buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode}}
+		buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode | keyEventFKeyUp}}
+		buf[2] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode}}
+		buf[3] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode | keyEventFKeyUp}}
+		return buf, 4, unicodeCharDelay
+	}
+}
+
+// foregroundFocusTarget resolves the foreground window's active keyboard focus HWND
+// (via GetGUIThreadInfo, falling back to the top-level foreground HWND) and its active HKL.
+func foregroundFocusTarget() (focusHwnd, hkl uintptr) {
+	fgHwnd, _, _ := procGetForegroundWindow.Call()
+	if fgHwnd == 0 {
+		return 0, 0
+	}
+	var pid uint32
+	tid, _, _ := procGetWindowThreadProcessId.Call(fgHwnd, uintptr(unsafe.Pointer(&pid)))
+	if tid == 0 {
+		return fgHwnd, 0
+	}
+	focusHwnd = fgHwnd
+	var gti guiThreadInfo
+	gti.CBSize = uint32(unsafe.Sizeof(gti))
+	if r, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gti))); r != 0 && gti.HwndFocus != 0 {
+		focusHwnd = gti.HwndFocus
+	}
+	hkl, _, _ = procGetKeyboardLayout.Call(tid)
+	return focusHwnd, hkl
+}
+
+// waitForegroundIdle sends a bounded WM_NULL ping to the active focus window so we don't
+// outpace a WinUI 3 / TSF thread while it is busy with layout, spellcheck, or font fallback.
+func waitForegroundIdle(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	var res uintptr
+	procSendMessageTimeoutW.Call(hwnd, wmNull, 0, 0, smtoAbortIfHung, 100, uintptr(unsafe.Pointer(&res)))
+}
+
+// isSafeASCIIVKChar restricts the virtual-key fast path to alphanumeric + space characters
+// (which are never dead keys on international layouts) so ASCII text carries exact VK codes
+// inside each WM_KEYDOWN and never touches Win32's single-slot VK_PACKET register.
+func isSafeASCIIVKChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == ' '
+}
+
+func resolveASCIIVirtualKey(r rune, hkl uintptr, capsLock bool) (vk, scan uint16, needShift, ok bool) {
+	if hkl == 0 || !isSafeASCIIVKChar(r) {
+		return 0, 0, false, false
+	}
+	v, _, _ := procVkKeyScanExW.Call(uintptr(uint16(r)), hkl)
+	res := int16(v)
+	if res == -1 {
+		return 0, 0, false, false
+	}
+	vk = uint16(uint8(res & 0xFF))
+	shiftState := uint8((uint16(res) >> 8) & 0xFF)
+	// Only accept unshifted or Shift-only mappings; fall back to KEYEVENTF_UNICODE for Ctrl/Alt/AltGr.
+	if shiftState&^uint8(1) != 0 {
+		return 0, 0, false, false
+	}
+	needShift = (shiftState & 1) != 0
+	if capsLock && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+		needShift = !needShift
+	}
+	sc, _, _ := procMapVirtualKeyExW.Call(uintptr(vk), mapVKVKToVSC, hkl)
+	return vk, uint16(sc), needShift, true
 }
 
 func sendUnicodeText(ctx context.Context, text string) error {
 	if text == "" {
 		return nil
 	}
-	// Send one character (down+up) per SendInput call with brief pacing.
-	// Batching many KEYEVENTF_UNICODE events into a single SendInput call overflows
-	// Windows 11 WinUI 3 / TSF input queues (e.g., Notepad) and causes dropped or
-	// repeated characters.
-	var buf [4]winKeybdInput
+	focusHwnd, hkl := foregroundFocusTarget()
+	capsState, _, _ := procGetKeyState.Call(uintptr(vkCapital))
+	capsLock := (capsState & 1) != 0
+	shiftScanRaw, _, _ := procMapVirtualKeyExW.Call(uintptr(vkLShift), mapVKVKToVSC, hkl)
+	shiftScan := uint16(shiftScanRaw)
+
+	shiftHeld := false
+	setShift := func(down bool) error {
+		if shiftHeld == down {
+			return nil
+		}
+		var flags uint32
+		if !down {
+			flags = keyEventFKeyUp
+		}
+		in := [1]winKeybdInput{{
+			Type: inputKeyboard,
+			KI:   keybdInput{VK: vkLShift, Scan: shiftScan, Flags: flags},
+		}}
+		if err := sendKeybdInputs(in[:]); err != nil {
+			return err
+		}
+		shiftHeld = down
+		if err := sleepCtx(ctx, shiftTransitionWait); err != nil {
+			return err
+		}
+		waitForegroundIdle(focusHwnd)
+		return nil
+	}
+	defer func() {
+		if shiftHeld {
+			in := [1]winKeybdInput{{
+				Type: inputKeyboard,
+				KI:   keybdInput{VK: vkLShift, Scan: shiftScan, Flags: keyEventFKeyUp},
+			}}
+			_ = sendKeybdInputs(in[:])
+		}
+	}()
+
 	for _, r := range text {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		switch r {
-		case '\n':
-			if err := sendKeyTap(0x0D, false); err != nil {
-				return err
-			}
-			if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
-				return err
-			}
-		case '\r':
+		if r == '\r' {
 			continue
-		case '\t':
-			if err := sendKeyTap(0x09, false); err != nil {
+		}
+		if vk, scan, needShift, ok := resolveASCIIVirtualKey(r, hkl, capsLock); ok {
+			if err := setShift(needShift); err != nil {
 				return err
 			}
-			if err := sleepCtx(ctx, 6*time.Millisecond); err != nil {
+			tap := [2]winKeybdInput{
+				{Type: inputKeyboard, KI: keybdInput{VK: vk, Scan: scan}},
+				{Type: inputKeyboard, KI: keybdInput{VK: vk, Scan: scan, Flags: keyEventFKeyUp}},
+			}
+			if err := sendKeybdInputs(tap[:]); err != nil {
 				return err
 			}
-		default:
-			if r <= 0xFFFF {
-				u16 := uint16(r)
-				buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode}}
-				buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode | keyEventFKeyUp}}
-				if err := sendKeybdInputs(buf[:2]); err != nil {
-					return err
-				}
-			} else {
-				// Non-BMP character (e.g., emoji): send both UTF-16 surrogate code units
-				// in a single 4-event SendInput so Win32/TSF reconstructs the surrogate pair.
-				r1, r2 := utf16.EncodeRune(r)
-				u1, u2 := uint16(r1), uint16(r2)
-				buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode}}
-				buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode | keyEventFKeyUp}}
-				buf[2] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode}}
-				buf[3] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode | keyEventFKeyUp}}
-				if err := sendKeybdInputs(buf[:4]); err != nil {
-					return err
-				}
-			}
-			if err := sleepCtx(ctx, 3*time.Millisecond); err != nil {
+			if err := sleepCtx(ctx, asciiVKCharDelay); err != nil {
 				return err
 			}
+			waitForegroundIdle(focusHwnd)
+			continue
+		}
+
+		// Ensure Shift is released before sending KEYEVENTF_UNICODE, Enter, or Tab.
+		if err := setShift(false); err != nil {
+			return err
+		}
+
+		buf, n, delay := unicodeRuneStep(r)
+		if n == 0 {
+			continue
+		}
+		// Send each 2-event (down+up) UTF-16 code unit individually with focus-window sync
+		// so Windows 11 WinUI 3 / TSF drains every VK_PACKET before the next arrives.
+		for off := 0; off < n; off += 2 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			waitForegroundIdle(focusHwnd)
+			if err := sendKeybdInputs(buf[off : off+2]); err != nil {
+				return err
+			}
+			if err := sleepCtx(ctx, delay); err != nil {
+				return err
+			}
+			waitForegroundIdle(focusHwnd)
 		}
 	}
-	return nil
+	return setShift(false)
 }
 
 func sendKeyTap(vk uint16, ext bool) error {
@@ -522,6 +694,9 @@ func sendKeybdInputs(inputs []winKeybdInput) error {
 }
 
 func parseVirtualKey(raw string) (vk uint16, extended bool, err error) {
+	if raw == " " {
+		return 0x20, false, nil
+	}
 	k := strings.ToLower(strings.TrimSpace(raw))
 	if len(k) == 1 {
 		c := k[0]
@@ -609,6 +784,30 @@ func parseVirtualKey(raw string) (vk uint16, extended bool, err error) {
 		return 0x7A, false, nil
 	case "f12":
 		return 0x7B, false, nil
+	case "f13":
+		return 0x7C, false, nil
+	case "f14":
+		return 0x7D, false, nil
+	case "f15":
+		return 0x7E, false, nil
+	case "f16":
+		return 0x7F, false, nil
+	case "f17":
+		return 0x80, false, nil
+	case "f18":
+		return 0x81, false, nil
+	case "f19":
+		return 0x82, false, nil
+	case "f20":
+		return 0x83, false, nil
+	case "f21":
+		return 0x84, false, nil
+	case "f22":
+		return 0x85, false, nil
+	case "f23":
+		return 0x86, false, nil
+	case "f24":
+		return 0x87, false, nil
 	case "volume_mute", "mute":
 		return 0xAD, true, nil
 	case "volume_down":

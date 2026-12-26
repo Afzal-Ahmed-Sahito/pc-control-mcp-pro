@@ -83,8 +83,13 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 	if len(in.Calls) > maxBatchCalls {
 		return nil, fmt.Errorf("calls list exceeds maximum of %d calls", maxBatchCalls)
 	}
-	// Validate every entry before running any of them so malformed trailing entries
-	// never discard the results of earlier side-effecting calls.
+	// Pre-validate every entry (tool existence, read-only constraint, and input schema)
+	// before executing any call so invalid trailing entries never leave partial side effects.
+	type preparedEntry struct {
+		name string
+		call preparedToolCall
+	}
+	prepared := make([]preparedEntry, 0, len(in.Calls))
 	for i, call := range in.Calls {
 		name := strings.TrimSpace(call.Tool)
 		if name == "" {
@@ -93,31 +98,35 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 		if name == "batch" || name == "batch_read" {
 			return nil, errors.New("batch tools cannot be nested")
 		}
+		fn, found, err := reg.prepareCall(name, call.Args, readOnlyOnly)
+		if !found {
+			return nil, fmt.Errorf("call %d: unknown or unavailable tool %q", i+1, name)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("call %d (%s): %w", i+1, name, err)
+		}
+		prepared = append(prepared, preparedEntry{name: name, call: fn})
 	}
 
 	if readOnlyOnly {
 		ctx = WithReadOnlyBatch(ctx)
 	}
 
-	out := batchOutput{Results: make([]batchCallResult, 0, len(in.Calls))}
+	out := batchOutput{Results: make([]batchCallResult, 0, len(prepared))}
 	var images []mcp.Content
 	var totalImageBytes int
 
-	for _, call := range in.Calls {
+	for _, entry := range prepared {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		name := strings.TrimSpace(call.Tool)
+		name := entry.name
+		res, err := entry.call(ctx)
 
-		res, found, err := reg.invoke(ctx, name, call.Args, readOnlyOnly)
-		if !found {
-			err = fmt.Errorf("unknown or unavailable tool %q", name)
-		}
-
-		// Immediately abort the batch on user cancellation or global kill-switch pause
-		// instead of continuing subsequent subcalls or hiding the cancellation.
-		if errors.Is(err, ErrUserCancelled) || errors.Is(err, policy.ErrPaused) {
+		// Immediately abort the batch on user cancellation, global kill-switch pause,
+		// or rate-limit exhaustion instead of continuing subsequent subcalls.
+		if errors.Is(err, ErrUserCancelled) || errors.Is(err, policy.ErrPaused) || errors.Is(err, policy.ErrRateLimited) {
 			return nil, err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {

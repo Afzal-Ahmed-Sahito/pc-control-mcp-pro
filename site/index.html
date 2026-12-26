@@ -188,8 +188,8 @@
           <div class="tool-item" data-cat="input"><div class="tool-item-top"><span class="tool-name">keyboard_action</span><span class="tool-access">write</span></div><div class="tool-desc">Type text or press shortcuts. Linux uses X11 XTEST for ASCII and xclip for Unicode text.</div></div>
           <div class="tool-item" data-cat="input"><div class="tool-item-top"><span class="tool-name">gui_batch</span><span class="tool-access">write</span></div><div class="tool-desc">Chain clicks, keys, waits, and UI actions with optional capture_after.</div></div>
 
-          <div class="tool-item" data-cat="batch"><div class="tool-item-top"><span class="tool-name">batch_read</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">Run up to 20 read-only calls sequentially in one request.</div></div>
-          <div class="tool-item" data-cat="batch"><div class="tool-item-top"><span class="tool-name">batch</span><span class="tool-access">write</span></div><div class="tool-desc">Run up to 20 mixed or write calls sequentially with pre-validation.</div></div>
+          <div class="tool-item" data-cat="batch"><div class="tool-item-top"><span class="tool-name">batch_read</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">Run up to 20 read-only calls sequentially with full tool and schema pre-validation and per-subcall rate limits.</div></div>
+          <div class="tool-item" data-cat="batch"><div class="tool-item-top"><span class="tool-name">batch</span><span class="tool-access">write</span></div><div class="tool-desc">Run up to 20 mixed or write calls sequentially with full tool and schema pre-validation and per-subcall rate limits.</div></div>
 
           <div class="tool-item" data-cat="window"><div class="tool-item-top"><span class="tool-name">window_list</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">List visible desktop windows with handles, titles, processes, and bounds.</div></div>
           <div class="tool-item" data-cat="window"><div class="tool-item-top"><span class="tool-name">window_manage</span><span class="tool-access">write</span></div><div class="tool-desc">Focus, resize or close windows. X11 support depends on the window manager.</div></div>
@@ -198,7 +198,7 @@
           <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">shell_exec</span><span class="tool-access">exec</span></div><div class="tool-desc">Run a host shell command and return output, errors and exit status.</div></div>
           <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">shell_session_start</span><span class="tool-access">exec</span></div><div class="tool-desc">Start a persistent shell session on the host.</div></div>
           <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">shell_session_send</span><span class="tool-access">exec</span></div><div class="tool-desc">Send input and return buffered output early when the shell exits.</div></div>
-          <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">shell_session_close</span><span class="tool-access">exec</span></div><div class="tool-desc">Terminate an interactive session and drain remaining output.</div></div>
+          <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">shell_session_close</span><span class="tool-access">exec</span></div><div class="tool-desc">Terminate an interactive shell session cleanly.</div></div>
           <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">process_list</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">List running processes with PID, name, and memory usage.</div></div>
           <div class="tool-item" data-cat="shell"><div class="tool-item-top"><span class="tool-name">process_kill</span><span class="tool-access">write</span></div><div class="tool-desc">Stop a running process by PID.</div></div>
 
@@ -209,7 +209,7 @@
           <div class="tool-item" data-cat="files"><div class="tool-item-top"><span class="tool-name">fs_search</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">Glob and regex search across local folders.</div></div>
           <div class="tool-item" data-cat="files"><div class="tool-item-top"><span class="tool-name">fs_manage</span><span class="tool-access">write</span></div><div class="tool-desc">Create dirs, move, copy, or delete (Recycle Bin or Linux Trash by default).</div></div>
 
-          <div class="tool-item" data-cat="system"><div class="tool-item-top"><span class="tool-name">system_info</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">CPU, RAM, disk space, uptime, OS version, and local IP addresses.</div></div>
+          <div class="tool-item" data-cat="system"><div class="tool-item-top"><span class="tool-name">system_info</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">OS platform, CPU, RAM, disks, uptime, and network interfaces.</div></div>
           <div class="tool-item" data-cat="system"><div class="tool-item-top"><span class="tool-name">clipboard_get</span><span class="tool-access tool-access--read">read</span></div><div class="tool-desc">Read Unicode text from the system clipboard.</div></div>
           <div class="tool-item" data-cat="system"><div class="tool-item-top"><span class="tool-name">clipboard_set</span><span class="tool-access">write</span></div><div class="tool-desc">Write Unicode text to the system clipboard.</div></div>
           <div class="tool-item" data-cat="system"><div class="tool-item-top"><span class="tool-name">notify</span><span class="tool-access">write</span></div><div class="tool-desc">Send a desktop notification. Linux uses notify-send.</div></div>
@@ -330,7 +330,7 @@
       </details>
       <details>
         <summary>Wayland and macOS limitations</summary>
-        <p>Wayland desktop control and the activity overlay are unsupported. The macOS CLI and server build for Intel and Apple Silicon, but desktop calls return <code>ErrUnsupported</code>.</p>
+        <p>Published release archives target Windows and Linux/X11 only. Wayland desktop control and the activity overlay are unsupported. macOS is currently unimplemented (stubbed in <code>other.go</code>, where desktop calls return <code>ErrUnsupported</code>) and excluded from release archives.</p>
         <a href="https://github.com/Waddah0-0/gemini-pc-mcp/blob/main/internal/platform/other.go">Inspect platform stubs ↗</a>
       </details>
     </section>

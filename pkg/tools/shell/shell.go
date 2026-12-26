@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -29,6 +31,8 @@ const (
 
 // Register adds shell, interactive session, and process management tools to the MCP server.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
+	sweepStaleSpillFiles(os.TempDir(), spillFileTTL)
+	deps.Registry.RegisterCleanup(cleanupTrackedSpillFiles)
 	registerShellExec(srv, deps)
 	registerInteractiveSessions(srv, deps)
 	registerProcessList(srv, deps)
@@ -68,7 +72,7 @@ func (w *limitedBuffer) String() string {
 
 type shellExecInput struct {
 	Command    string            `json:"command" jsonschema:"The shell command to execute on the host computer"`
-	Shell      string            `json:"shell,omitempty" jsonschema:"Optional shell to use: powershell (default on Windows), pwsh, cmd, or sh"`
+	Shell      string            `json:"shell,omitempty" jsonschema:"Optional shell: powershell, pwsh, cmd, or sh on Windows (default prefers pwsh if installed, else powershell; cmd is ~15x faster for simple one-liners); sh (default), bash, or zsh on Unix"`
 	Cwd        string            `json:"cwd,omitempty" jsonschema:"Optional working directory for the command"`
 	TimeoutSec int               `json:"timeout_sec,omitempty" jsonschema:"Optional execution timeout in seconds (default from config, max 600)"`
 	Env        map[string]string `json:"env,omitempty" jsonschema:"Optional extra environment variables to inject"`
@@ -88,7 +92,10 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "shell_exec",
 		Title:       "Execute Shell Command",
-		Description: "Execute a command in PowerShell, cmd, or sh on the host computer and return stdout, stderr, and exit code.",
+		Description: "Execute a command in PowerShell, pwsh, cmd, or sh/bash/zsh on the host computer and return stdout, stderr, and exit code. On Windows, default prefers pwsh if installed (else powershell); use shell=cmd for ~15x faster simple one-liners.",
+		InputSchema: tools.InputSchemaWithEnums[shellExecInput](map[string][]any{
+			"shell": {"powershell", "pwsh", "cmd", "sh", "bash", "zsh"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
@@ -120,13 +127,32 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 			timeoutSec = 600
 		}
 
+		bin, args, err := resolveShell(in.Shell, in.Command)
+		if err != nil {
+			return out, err
+		}
+
 		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
 
-		bin, args := resolveShell(in.Shell, in.Command)
+		var treeMu sync.Mutex
+		var tree *processTree
+
 		cmd := exec.CommandContext(execCtx, bin, args...)
-		hideWindow(cmd)
+		configureProcessTree(cmd)
 		cmd.WaitDelay = commandWaitDelay
+		cmd.Cancel = func() error {
+			treeMu.Lock()
+			t := tree
+			treeMu.Unlock()
+			if t != nil {
+				t.Kill()
+			}
+			if cmd.Process != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
 		if in.Cwd != "" {
 			cmd.Dir = in.Cwd
 		}
@@ -144,23 +170,41 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		cmd.Stderr = stderrBuf
 
 		start := time.Now()
-		err := cmd.Run()
+		if startErr := cmd.Start(); startErr != nil {
+			out.DurationMs = time.Since(start).Milliseconds()
+			return out, fmt.Errorf("failed to start shell %q: %w", bin, startErr)
+		}
+		t := attachProcessTree(cmd)
+		treeMu.Lock()
+		tree = t
+		treeMu.Unlock()
+		if execCtx.Err() != nil {
+			t.Kill()
+		}
+		err = cmd.Wait()
+		t.Close()
 		out.DurationMs = time.Since(start).Milliseconds()
 
 		// Check parent context cancellation first so user Esc cancellation is never
 		// masked as a regular non-zero ExitError.
+		var waitDelayNote string
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			out.TimedOut = true
 			out.ExitCode = -1
+		} else if errors.Is(err, exec.ErrWaitDelay) {
+			if cmd.ProcessState != nil {
+				out.ExitCode = cmd.ProcessState.ExitCode()
+			}
+			waitDelayNote = "[note: process exited, but a background child held stdio open past wait delay]"
 		} else if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
 				out.ExitCode = exitErr.ExitCode()
 			} else {
-				return out, fmt.Errorf("failed to start shell %q: %w", bin, err)
+				return out, fmt.Errorf("shell %q failed: %w", bin, err)
 			}
 		}
 
@@ -168,8 +212,15 @@ func registerShellExec(srv *mcp.Server, deps tools.Dependencies) {
 		if maxBytes <= 0 {
 			maxBytes = 32768
 		}
+		stderrRaw := stderrBuf.String()
+		if waitDelayNote != "" {
+			if stderrRaw != "" && !strings.HasSuffix(stderrRaw, "\n") {
+				stderrRaw += "\n"
+			}
+			stderrRaw += waitDelayNote
+		}
 		stdoutStr, trunc1, log1 := truncateOutput(stdoutBuf.String(), maxBytes, "stdout", true)
-		stderrStr, trunc2, log2 := truncateOutput(stderrBuf.String(), maxBytes/2, "stderr", true)
+		stderrStr, trunc2, log2 := truncateOutput(stderrRaw, maxBytes/2, "stderr", true)
 		out.Stdout = stdoutStr
 		out.Stderr = stderrStr
 		out.Truncated = trunc1 || trunc2 || stdoutBuf.dropped > 0 || stderrBuf.dropped > 0
@@ -192,31 +243,47 @@ var lookPwsh = sync.OnceValue(func() string {
 	return p
 })
 
-func resolveShell(requested, command string) (string, []string) {
+func resolveShell(requested, command string) (string, []string, error) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if runtime.GOOS == "windows" {
 		switch req {
-		case "cmd", "cmd.exe":
-			return resolveSystemShellBinary("cmd.exe"), []string{"/C", command}
-		case "pwsh":
+		case "":
 			if p := lookPwsh(); p != "" {
-				return p, []string{"-NoProfile", "-NonInteractive", "-Command", command}
+				return p, []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
 			}
-			return resolveSystemShellBinary("powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", command}
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+		case "powershell", "powershell.exe":
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+		case "pwsh", "pwsh.exe":
+			if p := lookPwsh(); p != "" {
+				return p, []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+			}
+			return resolveSystemShellBinary("powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+		case "cmd", "cmd.exe":
+			return resolveSystemShellBinary("cmd.exe"), []string{"/C", command}, nil
+		case "sh":
+			if p, err := exec.LookPath("sh"); err == nil && p != "" {
+				return p, []string{"-c", command}, nil
+			}
+			return "", nil, errors.New(`shell "sh" is not available on Windows (not found on PATH); use powershell, pwsh, or cmd`)
 		default:
-			if p := lookPwsh(); p != "" && req == "" {
-				return p, []string{"-NoProfile", "-NonInteractive", "-Command", command}
-			}
-			return resolveSystemShellBinary("powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", command}
+			return "", nil, fmt.Errorf("unsupported shell %q on Windows; allowed: powershell, pwsh, cmd, or sh (if installed)", requested)
 		}
 	}
 	switch req {
+	case "", "sh":
+		return "sh", []string{"-c", command}, nil
 	case "bash":
-		return "bash", []string{"-c", command}
+		return "bash", []string{"-c", command}, nil
 	case "zsh":
-		return "zsh", []string{"-c", command}
+		return "zsh", []string{"-c", command}, nil
+	case "pwsh":
+		if p := lookPwsh(); p != "" {
+			return p, []string{"-NoProfile", "-NonInteractive", "-Command", command}, nil
+		}
+		return "", nil, errors.New(`shell "pwsh" is not installed or not on PATH; use sh, bash, or zsh`)
 	default:
-		return "sh", []string{"-c", command}
+		return "", nil, fmt.Errorf("unsupported shell %q; allowed: sh, bash, zsh, or pwsh", requested)
 	}
 }
 
@@ -253,6 +320,49 @@ func trackSpillFile(path string) {
 		_ = os.Remove(oldest.path)
 	}
 	spillTracker.mu.Unlock()
+}
+
+// cleanupTrackedSpillFiles removes all currently tracked spill files and cancels their TTL timers.
+func cleanupTrackedSpillFiles() {
+	spillTracker.mu.Lock()
+	entries := spillTracker.entries
+	spillTracker.entries = nil
+	spillTracker.mu.Unlock()
+
+	for _, e := range entries {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		_ = os.Remove(e.path)
+	}
+}
+
+// sweepStaleSpillFiles removes orphaned shell spill log files older than maxAge from dir.
+func sweepStaleSpillFiles(dir string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		if !strings.HasPrefix(name, "gemini-pc-mcp-stdout-") && !strings.HasPrefix(name, "gemini-pc-mcp-stderr-") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 func truncateOutput(s string, maxBytes int, label string, spill bool) (trimmed string, truncated bool, spillPath string) {
@@ -328,18 +438,40 @@ func registerProcessList(srv *mcp.Server, deps tools.Dependencies) {
 		if len(procs) > limit {
 			procs = procs[:limit]
 		}
+		if procs == nil {
+			procs = make([]platform.ProcessInfo, 0)
+		}
 		return processListOutput{Total: total, Processes: procs}, nil
 	})
 }
 
 type processKillInput struct {
 	PID   uint32 `json:"pid" jsonschema:"Process ID (PID) to terminate"`
-	Force bool   `json:"force,omitempty" jsonschema:"Force terminate the process"`
+	Force bool   `json:"force,omitempty" jsonschema:"Force terminate the process (sends SIGKILL instead of SIGTERM on Unix; ignored on Windows where TerminateProcess is always forced)"`
 }
 
 type processKillOutput struct {
 	KilledPID uint32 `json:"killed_pid"`
 	Status    string `json:"status"`
+}
+
+func validateKillPID(goos string, selfPID int, pid uint32) error {
+	if pid == 0 {
+		return errors.New("pid must be > 0")
+	}
+	if selfPID > 0 && pid == uint32(selfPID) {
+		return errors.New("refusing to terminate the MCP server process itself")
+	}
+	if goos == "windows" && pid == 4 {
+		return errors.New("refusing to terminate Windows System process (PID 4)")
+	}
+	if goos != "windows" && pid == 1 {
+		return errors.New("refusing to terminate init process (PID 1)")
+	}
+	if goos != "windows" && pid > math.MaxInt32 {
+		return fmt.Errorf("pid %d exceeds maximum valid POSIX PID (%d)", pid, math.MaxInt32)
+	}
+	return nil
 }
 
 func registerProcessKill(srv *mcp.Server, deps tools.Dependencies) {
@@ -353,17 +485,8 @@ func registerProcessKill(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in processKillInput) (processKillOutput, error) {
-		if in.PID == 0 {
-			return processKillOutput{}, errors.New("pid must be > 0")
-		}
-		if in.PID == uint32(os.Getpid()) {
-			return processKillOutput{}, errors.New("refusing to terminate the MCP server process itself")
-		}
-		if runtime.GOOS == "windows" && in.PID == 4 {
-			return processKillOutput{}, errors.New("refusing to terminate Windows System process (PID 4)")
-		}
-		if runtime.GOOS != "windows" && in.PID == 1 {
-			return processKillOutput{}, errors.New("refusing to terminate init process (PID 1)")
+		if err := validateKillPID(runtime.GOOS, os.Getpid(), in.PID); err != nil {
+			return processKillOutput{}, err
 		}
 		if err := deps.Platform.KillProcess(ctx, in.PID, in.Force); err != nil {
 			return processKillOutput{}, err

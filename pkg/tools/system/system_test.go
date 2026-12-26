@@ -3,6 +3,7 @@ package system
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -17,37 +18,60 @@ import (
 
 type fakeSystemPlatform struct {
 	platform.Platform
-	clipText   string
-	lastNotify string
-	lastMedia  string
-	lastPower  string
+	clipText       string
+	lastNotify     string
+	lastMedia      string
+	lastPower      string
+	lastBrightness int
+	powerCalled    int
+	failAll        bool
 }
 
 func (f *fakeSystemPlatform) SystemInfo(_ context.Context) (*platform.SystemInfo, error) {
+	if f.failAll {
+		return nil, errors.New("sysinfo failed")
+	}
 	return &platform.SystemInfo{Hostname: "test-host", OS: "test", NumCPU: 4}, nil
 }
 
 func (f *fakeSystemPlatform) ClipboardGet(_ context.Context) (string, error) {
+	if f.failAll {
+		return "", errors.New("clipboard get failed")
+	}
 	return f.clipText, nil
 }
 
 func (f *fakeSystemPlatform) ClipboardSet(_ context.Context, text string) error {
+	if f.failAll {
+		return errors.New("clipboard set failed")
+	}
 	f.clipText = text
 	return nil
 }
 
 func (f *fakeSystemPlatform) Notify(_ context.Context, title, message string) error {
+	if f.failAll {
+		return errors.New("notify failed")
+	}
 	f.lastNotify = title + ":" + message
 	return nil
 }
 
 func (f *fakeSystemPlatform) MediaControl(_ context.Context, action string, _ int) error {
+	if f.failAll {
+		return errors.New("media failed")
+	}
 	f.lastMedia = action
 	return nil
 }
 
-func (f *fakeSystemPlatform) PowerAction(_ context.Context, action string, _ int) error {
+func (f *fakeSystemPlatform) PowerAction(_ context.Context, action string, brightness int) error {
+	if f.failAll {
+		return errors.New("power failed")
+	}
+	f.powerCalled++
 	f.lastPower = action
+	f.lastBrightness = brightness
 	return nil
 }
 
@@ -166,5 +190,118 @@ func TestDisabledClipboardToolHidesClipboardResource(t *testing.T) {
 		if r.URI == "host://clipboard/text" {
 			t.Fatal("host://clipboard/text should be hidden when clipboard_get is disabled")
 		}
+	}
+}
+
+func TestSystemPowerBrightnessRequiresExplicitValue(t *testing.T) {
+	sess, plat, _ := newTestSystemClient(t, nil, "")
+
+	// Omitted brightness must fail and never call PowerAction (prevents 0% black screen).
+	res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "system_power",
+		Arguments: map[string]any{"action": "brightness"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool transport err: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected error when brightness is omitted for action=brightness, got %+v", res)
+	}
+	if plat.powerCalled != 0 {
+		t.Fatalf("PowerAction should not have been called when brightness was omitted, calls=%d", plat.powerCalled)
+	}
+
+	// Explicit brightness=0 and brightness=75 must succeed.
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "system_power",
+		Arguments: map[string]any{"action": "brightness", "brightness": 0},
+	})
+	if err != nil || res.IsError || plat.lastBrightness != 0 || plat.powerCalled != 1 {
+		t.Fatalf("explicit brightness=0 failed: err=%v res=%+v brightness=%d calls=%d", err, res, plat.lastBrightness, plat.powerCalled)
+	}
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "system_power",
+		Arguments: map[string]any{"action": "brightness", "brightness": 75},
+	})
+	if err != nil || res.IsError || plat.lastBrightness != 75 {
+		t.Fatalf("explicit brightness=75 failed: err=%v res=%+v brightness=%d", err, res, plat.lastBrightness)
+	}
+
+	// Invalid enum action rejected.
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "system_power",
+		Arguments: map[string]any{"action": "shutdown"},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected invalid action 'shutdown' to be rejected")
+	}
+}
+
+func TestNotifyValidationMediaAliasesAndErrorBranches(t *testing.T) {
+	sess, plat, _ := newTestSystemClient(t, nil, "clip")
+
+	// Empty or whitespace message must fail.
+	for _, msg := range []string{"", "   "} {
+		res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{
+			Name:      "notify",
+			Arguments: map[string]any{"message": msg},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected notify with empty message %q to fail", msg)
+		}
+	}
+
+	// Omitted title defaults to "PC Control".
+	res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "notify",
+		Arguments: map[string]any{"message": "hello"},
+	})
+	if err != nil || res.IsError || plat.lastNotify != "PC Control:hello" {
+		t.Fatalf("notify default title mismatch: err=%v res=%+v got=%q", err, res, plat.lastNotify)
+	}
+
+	// media_control documented aliases work.
+	for _, alias := range []string{"play", "pause", "previous"} {
+		res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{
+			Name:      "media_control",
+			Arguments: map[string]any{"action": alias},
+		})
+		if err != nil || res.IsError || plat.lastMedia != alias {
+			t.Fatalf("media_control alias %q failed: err=%v res=%+v", alias, err, res)
+		}
+	}
+
+	// host://system/summary resource works.
+	sumRes, err := sess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "host://system/summary"})
+	if err != nil || len(sumRes.Contents) != 1 || !strings.Contains(sumRes.Contents[0].Text, "test-host") {
+		t.Fatalf("host://system/summary failed: err=%v res=%+v", err, sumRes)
+	}
+
+	// Platform error propagation across tools & resources.
+	plat.failAll = true
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"system_info", map[string]any{}},
+		{"clipboard_get", map[string]any{}},
+		{"clipboard_set", map[string]any{"text": "x"}},
+		{"notify", map[string]any{"message": "x"}},
+		{"media_control", map[string]any{"action": "mute"}},
+		{"system_power", map[string]any{"action": "lock"}},
+	} {
+		r, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		if err != nil || !r.IsError {
+			t.Fatalf("expected %s to surface platform error, err=%v res=%+v", tc.name, err, r)
+		}
+	}
+	if _, err := sess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "host://system/summary"}); err == nil {
+		t.Fatal("expected host://system/summary error when platform fails")
+	}
+	if _, err := sess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "host://clipboard/text"}); err == nil {
+		t.Fatal("expected host://clipboard/text error when platform fails")
 	}
 }

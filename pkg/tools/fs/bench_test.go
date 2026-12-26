@@ -125,3 +125,64 @@ func BenchmarkFsRead(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFsSearchWithPolicy(b *testing.B) {
+	dir := b.TempDir()
+	line := strings.Repeat("func example() { return 42 }\n", 100)
+	for i := 0; i < 60; i++ {
+		sub := filepath.Join(dir, fmt.Sprintf("pkg%02d", i%6))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		content := line
+		if i%10 == 0 {
+			content += "// BENCH_TARGET_MATCH\n"
+		}
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("file%02d.go", i)), []byte(content), 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	cfg := config.DefaultConfig().Policy
+	cfg.AuditLogPath = ""
+	cfg.RateLimitPerMin = 0
+	cfg.AllowedPaths = []string{dir}
+	cfg.DeniedPaths = []string{filepath.Join(dir, "secret")}
+	pol, err := policy.New(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer pol.Close()
+
+	reg := tools.NewRegistry()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "bench", Version: "1.0.0"}, nil)
+	deps := tools.Dependencies{Policy: pol, Registry: reg, Transport: "stdio"}
+	Register(srv, deps)
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		b.Fatal(err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "bench-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "fs_search",
+			Arguments: map[string]any{
+				"root":          dir,
+				"file_glob":     "*.go",
+				"content_regex": "BENCH_TARGET_MATCH",
+			},
+		})
+		if err != nil || res.IsError {
+			b.Fatalf("fs_search failed: err=%v res=%+v", err, res)
+		}
+	}
+}

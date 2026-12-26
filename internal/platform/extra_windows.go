@@ -56,9 +56,11 @@ type shFileOpStructW struct {
 // native COM UIA is unavailable. Embedded on windowsBackend so instances stay isolated.
 type uiaWorker struct {
 	mu         sync.Mutex
+	stopMu     sync.Mutex
 	closed     bool
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
+	activeProc *os.Process
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	stdoutPipe io.ReadCloser
@@ -214,22 +216,33 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 `
 
+func (w *uiaWorker) isClosed() bool {
+	w.stopMu.Lock()
+	closed := w.closed
+	w.stopMu.Unlock()
+	return closed
+}
+
 func (w *uiaWorker) warmup() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.closed {
+	if !w.isClosed() {
 		_ = w.ensureStartedLocked(context.Background())
 	}
 }
 
 func (w *uiaWorker) close() {
-	w.mu.Lock()
-	cancel := w.stopCancel
+	w.stopMu.Lock()
 	w.closed = true
-	w.mu.Unlock()
+	cancel := w.stopCancel
+	proc := w.activeProc
+	w.stopMu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if proc != nil {
+		_ = proc.Kill()
 	}
 
 	w.mu.Lock()
@@ -238,7 +251,7 @@ func (w *uiaWorker) close() {
 }
 
 func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
-	if w.closed {
+	if w.isClosed() {
 		return errors.New("UIA worker closed")
 	}
 	if w.cmd != nil && w.cmd.Process != nil && w.cmd.ProcessState == nil {
@@ -247,26 +260,41 @@ func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
 	w.resetLocked()
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
+	w.stopMu.Lock()
+	if w.closed {
+		w.stopMu.Unlock()
+		stopCancel()
+		return errors.New("UIA worker closed")
+	}
 	w.stopCtx = stopCtx
 	w.stopCancel = stopCancel
+	w.stopMu.Unlock()
 
 	cmd := newHiddenPowerShellCommand(nil, uiaWorkerScript)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		stopCancel()
+		w.clearStopState(stopCancel)
 		return err
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		stopCancel()
+		w.clearStopState(stopCancel)
 		return err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdoutPipe.Close()
-		stopCancel()
+		w.clearStopState(stopCancel)
 		return fmt.Errorf("start UIA worker: %w", err)
+	}
+
+	w.stopMu.Lock()
+	w.activeProc = cmd.Process
+	closedNow := w.closed
+	w.stopMu.Unlock()
+	if closedNow && cmd.Process != nil {
+		_ = cmd.Process.Kill()
 	}
 
 	reader := bufio.NewReaderSize(stdoutPipe, 256*1024)
@@ -292,7 +320,7 @@ func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
 		<-readyCh
 		_ = stdoutPipe.Close()
 		_ = cmd.Wait()
-		stopCancel()
+		w.clearStopState(stopCancel)
 	}
 
 	timer := time.NewTimer(10 * time.Second)
@@ -312,7 +340,7 @@ func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
 			}
 			_ = stdoutPipe.Close()
 			_ = cmd.Wait()
-			stopCancel()
+			w.clearStopState(stopCancel)
 			return startErr
 		}
 	case <-stopCtx.Done():
@@ -333,12 +361,22 @@ func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
 	return nil
 }
 
-func (w *uiaWorker) resetLocked() {
-	if w.stopCancel != nil {
-		w.stopCancel()
-		w.stopCancel = nil
-		w.stopCtx = nil
+func (w *uiaWorker) clearStopState(fallbackCancel context.CancelFunc) {
+	w.stopMu.Lock()
+	cancel := w.stopCancel
+	w.stopCancel = nil
+	w.stopCtx = nil
+	w.activeProc = nil
+	w.stopMu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else if fallbackCancel != nil {
+		fallbackCancel()
 	}
+}
+
+func (w *uiaWorker) resetLocked() {
+	w.clearStopState(nil)
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 		w.stdin = nil
@@ -380,8 +418,15 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 		}
 	}
 
-	// Capture reader locally before spawning goroutine so w.resetLocked() setting w.stdout=nil cannot race.
+	// Capture reader and stop channel locally before spawning goroutine so w.resetLocked() cannot race.
 	stdout := w.stdout
+	w.stopMu.Lock()
+	var stopDone <-chan struct{}
+	if w.stopCtx != nil {
+		stopDone = w.stopCtx.Done()
+	}
+	w.stopMu.Unlock()
+
 	type readRes struct {
 		line string
 		err  error
@@ -403,6 +448,13 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 			return nil, fmt.Errorf("UIA worker read: %w", r.err)
 		}
 		raw = strings.TrimSpace(r.line)
+	case <-stopDone:
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+		<-resCh
+		w.resetLocked()
+		return nil, errors.New("UIA worker closed")
 	case <-timeout.C:
 		if w.cmd != nil && w.cmd.Process != nil {
 			_ = w.cmd.Process.Kill()
@@ -591,7 +643,7 @@ func notifyCommandEnv(base []string, title, message string) []string {
 func buildNotifyCommand(ctx context.Context, title, message string) *exec.Cmd {
 	cleanTitle := sanitizeToastText(title, maxNotifyTitleRunes)
 	if strings.TrimSpace(cleanTitle) == "" {
-		cleanTitle = "PC Control (gemini-pc-mcp)"
+		cleanTitle = "PC Control"
 	}
 	cleanMessage := sanitizeToastText(message, maxNotifyMsgRunes)
 
@@ -705,11 +757,27 @@ func validateRecyclePath(path string) (string, error) {
 	return abs, nil
 }
 
+func formatSHFileOpError(code uintptr, path string) error {
+	switch code {
+	case 2, 3: // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+		return fmt.Errorf("recycle %q: %w", path, os.ErrNotExist)
+	case 5, 0x78: // ERROR_ACCESS_DENIED, DE_ACCESSDENIEDSRC
+		return fmt.Errorf("recycle %q: %w", path, os.ErrPermission)
+	case 32: // ERROR_SHARING_VIOLATION
+		return fmt.Errorf("recycle %q failed: file is in use by another process", path)
+	default:
+		return fmt.Errorf("SHFileOperationW recycle failed (code %d)", code)
+	}
+}
+
 // RecyclePath moves a file or folder safely into the Windows Recycle Bin via SHFileOperationW.
 func (b *windowsBackend) RecyclePath(_ context.Context, path string) error {
 	abs, err := validateRecyclePath(path)
 	if err != nil {
 		return err
+	}
+	if _, statErr := os.Lstat(abs); errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("recycle %q: %w", abs, os.ErrNotExist)
 	}
 	// SHFileOperationW requires a double-null-terminated UTF-16 string.
 	encoded := append(utf16.Encode([]rune(abs)), 0, 0)
@@ -721,7 +789,7 @@ func (b *windowsBackend) RecyclePath(_ context.Context, path string) error {
 	r, _, _ := procSHFileOperationW.Call(uintptr(unsafe.Pointer(&op)))
 	runtime.KeepAlive(encoded)
 	if r != 0 {
-		return fmt.Errorf("SHFileOperationW recycle failed (code %d)", r)
+		return formatSHFileOpError(r, abs)
 	}
 	if op.AnyOperationsAborted != 0 {
 		return errors.New("recycle operation was aborted")

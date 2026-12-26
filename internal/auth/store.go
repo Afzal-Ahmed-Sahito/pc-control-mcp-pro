@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,6 +19,7 @@ import (
 var (
 	ErrRefreshTokenInvalid = errors.New("refresh_token is invalid or expired")
 	ErrClientNotFound      = errors.New("client no longer registered")
+	ErrCorruptState        = errors.New("oauth state is corrupted or unreadable")
 )
 
 // Client represents a registered OAuth 2.1 client (via DCR, CIMD, or static config).
@@ -53,6 +56,7 @@ type Store struct {
 	filePath   string
 	dirCreated bool
 	state      persistedState
+	saveHook   func() error // optional test hook for simulating persistence failures
 }
 
 // NewStore opens or creates the encrypted OAuth state store at filePath.
@@ -81,11 +85,11 @@ func NewStore(filePath string) (*Store, error) {
 	}
 	plain, err := unprotectData(data)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt oauth state: %w", err)
+		return nil, fmt.Errorf("%w: decrypt oauth state %q: %w", ErrCorruptState, filePath, err)
 	}
 	defer clear(plain)
 	if err := json.Unmarshal(plain, &s.state); err != nil {
-		return nil, fmt.Errorf("decode oauth state: %w", err)
+		return nil, fmt.Errorf("%w: decode oauth state %q: %w", ErrCorruptState, filePath, err)
 	}
 	if s.state.Clients == nil {
 		s.state.Clients = make(map[string]*Client)
@@ -100,7 +104,20 @@ func NewStore(filePath string) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) snapshotLocked() persistedState {
+	return persistedState{
+		Clients:       maps.Clone(s.state.Clients),
+		AccessTokens:  maps.Clone(s.state.AccessTokens),
+		RefreshTokens: maps.Clone(s.state.RefreshTokens),
+	}
+}
+
 func (s *Store) saveLocked() error {
+	if s.saveHook != nil {
+		if err := s.saveHook(); err != nil {
+			return err
+		}
+	}
 	if s.filePath == "" {
 		return nil
 	}
@@ -211,6 +228,7 @@ func capTokenMapLocked(m map[string]*TokenRecord, limit int) {
 func (s *Store) ReconcileStaticClient(c *Client) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevClients := maps.Clone(s.state.Clients)
 	changed := false
 	for id, existing := range s.state.Clients {
 		if existing != nil && existing.Source == "static" {
@@ -234,12 +252,17 @@ func (s *Store) ReconcileStaticClient(c *Client) error {
 	if !changed {
 		return nil
 	}
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state.Clients = prevClients
+		return err
+	}
+	return nil
 }
 
 func (s *Store) PutClient(c *Client) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
 	if _, exists := s.state.Clients[c.ClientID]; !exists && c.Source != "static" {
 		s.pruneExpiredLocked()
 		dynamicCount := 0
@@ -272,13 +295,18 @@ func (s *Store) PutClient(c *Client) error {
 				}
 			}
 			if oldestID == "" {
+				s.state = prev
 				return errors.New("maximum number of registered OAuth clients reached")
 			}
 			delete(s.state.Clients, oldestID)
 		}
 	}
 	s.state.Clients[c.ClientID] = cloneClient(c)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 func (s *Store) GetClient(clientID string) (*Client, bool) {
@@ -307,8 +335,13 @@ func (s *Store) ListClients() []*Client {
 func (s *Store) PutTokens(access, refresh *TokenRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
 	s.pruneExpiredLocked()
-	return s.putTokensLocked(access, refresh)
+	if err := s.putTokensLocked(access, refresh); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 // RefreshTokens revalidates and preserves a confidential client's refresh
@@ -316,25 +349,71 @@ func (s *Store) PutTokens(access, refresh *TokenRecord) error {
 func (s *Store) RefreshTokens(rawRefresh string, access, refresh *TokenRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
 	s.pruneExpiredLocked()
 
 	h := hashSecret(rawRefresh)
 	existing, ok := s.state.RefreshTokens[h]
-	if !ok || time.Now().After(existing.ExpiresAt) ||
+	if !ok || existing == nil || time.Now().After(existing.ExpiresAt) ||
 		refresh == nil || refresh.TokenHash != h || existing.ClientID != refresh.ClientID {
+		s.state = prev
 		return ErrRefreshTokenInvalid
 	}
 	client, ok := s.state.Clients[existing.ClientID]
 	if !ok || client == nil {
+		s.state = prev
 		return ErrClientNotFound
 	}
 	if !isConfidentialClient(client) {
+		s.state = prev
 		return ErrRefreshTokenInvalid
 	}
-	return s.putTokensLocked(access, refresh)
+	if err := s.putTokensLocked(access, refresh); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
+}
+
+// RotateRefreshToken atomically validates and deletes rawRefresh, inserts the new
+// access and refresh tokens, and persists state in a single write. On persistence
+// failure, in-memory state is rolled back so the old refresh token is not lost.
+func (s *Store) RotateRefreshToken(rawRefresh string, access, newRefresh *TokenRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
+	s.pruneExpiredLocked()
+
+	h := hashSecret(rawRefresh)
+	existing, ok := s.state.RefreshTokens[h]
+	if !ok || existing == nil || time.Now().After(existing.ExpiresAt) {
+		s.state = prev
+		return ErrRefreshTokenInvalid
+	}
+	if access != nil && existing.ClientID != access.ClientID {
+		s.state = prev
+		return ErrRefreshTokenInvalid
+	}
+	if newRefresh != nil && existing.ClientID != newRefresh.ClientID {
+		s.state = prev
+		return ErrRefreshTokenInvalid
+	}
+	client, ok := s.state.Clients[existing.ClientID]
+	if !ok || client == nil {
+		s.state = prev
+		return ErrClientNotFound
+	}
+	delete(s.state.RefreshTokens, h)
+	if err := s.putTokensLocked(access, newRefresh); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 func (s *Store) putTokensLocked(access, refresh *TokenRecord) error {
+	prevAccess := maps.Clone(s.state.AccessTokens)
+	prevRefresh := maps.Clone(s.state.RefreshTokens)
 	if access != nil {
 		if _, exists := s.state.AccessTokens[access.TokenHash]; !exists {
 			capTokenMapLocked(s.state.AccessTokens, maxAccessTokens)
@@ -347,7 +426,12 @@ func (s *Store) putTokensLocked(access, refresh *TokenRecord) error {
 		}
 		s.state.RefreshTokens[refresh.TokenHash] = cloneTokenRecord(refresh)
 	}
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state.AccessTokens = prevAccess
+		s.state.RefreshTokens = prevRefresh
+		return err
+	}
+	return nil
 }
 
 func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
@@ -414,23 +498,74 @@ func (s *Store) RevokeToken(rawToken string) error {
 	if !hasAccess && !hasRefresh {
 		return nil
 	}
+	prev := s.snapshotLocked()
 	delete(s.state.AccessTokens, h)
 	delete(s.state.RefreshTokens, h)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
+}
+
+// RevokeClient revokes all access and refresh tokens for clientID and deletes
+// the client registration unless it is a static client.
+func (s *Store) RevokeClient(clientID string) error {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return ErrClientNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
+	changed := false
+	client, exists := s.state.Clients[clientID]
+	if exists && (client == nil || client.Source != "static") {
+		delete(s.state.Clients, clientID)
+		changed = true
+	}
+	for k, t := range s.state.AccessTokens {
+		if t != nil && t.ClientID == clientID {
+			delete(s.state.AccessTokens, k)
+			changed = true
+		}
+	}
+	for k, t := range s.state.RefreshTokens {
+		if t != nil && t.ClientID == clientID {
+			delete(s.state.RefreshTokens, k)
+			changed = true
+		}
+	}
+	if !changed {
+		if exists {
+			return nil
+		}
+		return ErrClientNotFound
+	}
+	if err := s.saveLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 // RevokeAll invalidates all tokens and clears all non-static clients.
 func (s *Store) RevokeAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.snapshotLocked()
 	s.state.AccessTokens = make(map[string]*TokenRecord)
 	s.state.RefreshTokens = make(map[string]*TokenRecord)
 	for id, c := range s.state.Clients {
-		if c.Source != "static" {
+		if c == nil || c.Source != "static" {
 			delete(s.state.Clients, id)
 		}
 	}
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.state = prev
+		return err
+	}
+	return nil
 }
 
 // Stats returns counts of registered clients and active (non-expired) tokens without mutating state.

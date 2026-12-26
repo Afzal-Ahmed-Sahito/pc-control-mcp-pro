@@ -1,4 +1,4 @@
-﻿//go:build windows
+//go:build windows
 
 package overlay
 
@@ -32,6 +32,8 @@ var (
 	procPostMessageW             = user32.NewProc("PostMessageW")
 	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
+	procEnumDisplayMonitors      = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
 	procGetDC                    = user32.NewProc("GetDC")
 	procReleaseDC                = user32.NewProc("ReleaseDC")
 	procUpdateLayeredWindow      = user32.NewProc("UpdateLayeredWindow")
@@ -68,16 +70,17 @@ const (
 	wsExLayered     = 0x00080000
 	wsExNoActivate  = 0x08000000
 
-	swHide       = 0
-	swShowNoAct  = 4
-	ulwAlpha     = 0x00000002
-	acSrcOver    = 0x00
-	acSrcAlpha   = 0x01
-	wdaExclCap   = 0x00000011 // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
-	smCXScreen   = 0
-	smCYScreen   = 1
-	biRGB        = 0
-	dibRGBColors = 0
+	swHide             = 0
+	swShowNoAct        = 4
+	ulwAlpha           = 0x00000002
+	acSrcOver          = 0x00
+	acSrcAlpha         = 0x01
+	wdaExclCap         = 0x00000011 // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
+	smCXScreen         = 0
+	smCYScreen         = 1
+	monitorInfoPrimary = 1
+	biRGB              = 0
+	dibRGBColors       = 0
 
 	wmDestroy       = 0x0002
 	wmDisplayChange = 0x007E
@@ -133,6 +136,13 @@ type winPoint struct{ X, Y int32 }
 type winSize struct{ CX, CY int32 }
 type winRect struct{ Left, Top, Right, Bottom int32 }
 
+type monitorInfoW struct {
+	Size    uint32
+	Monitor winRect
+	Work    winRect
+	Flags   uint32
+}
+
 type winMsg struct {
 	Hwnd    uintptr
 	Message uint32
@@ -176,6 +186,18 @@ type kbdllHookStruct struct {
 	ExtraInfo uintptr
 }
 
+type overlayMonitor struct {
+	X       int
+	Y       int
+	W       int
+	H       int
+	Primary bool
+}
+
+type overlayEnumMonState struct {
+	monitors []overlayMonitor
+}
+
 var (
 	activeOverlayMu sync.RWMutex
 	activeOverlay   *winOverlay
@@ -184,6 +206,10 @@ var (
 	borderWndProcCB  uintptr
 	pillWndProcCB    uintptr
 	llKeyboardProcCB uintptr
+	enumMonitorsCB   uintptr
+
+	overlayEnumMonSeq atomic.Uintptr
+	overlayEnumMonMap sync.Map
 )
 
 func initOverlayCallbacks() {
@@ -191,7 +217,65 @@ func initOverlayCallbacks() {
 		borderWndProcCB = syscall.NewCallback(borderWndProc)
 		pillWndProcCB = syscall.NewCallback(pillWndProc)
 		llKeyboardProcCB = syscall.NewCallback(llKeyboardProc)
+		enumMonitorsCB = syscall.NewCallback(overlayEnumMonitorsProc)
 	})
+}
+
+func overlayEnumMonitorsProc(hMon uintptr, _ uintptr, _ uintptr, dwData uintptr) uintptr {
+	v, ok := overlayEnumMonMap.Load(dwData)
+	if !ok {
+		return 0
+	}
+	st := v.(*overlayEnumMonState)
+	var mi monitorInfoW
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+		w := int(mi.Monitor.Right - mi.Monitor.Left)
+		h := int(mi.Monitor.Bottom - mi.Monitor.Top)
+		if w > 0 && h > 0 {
+			st.monitors = append(st.monitors, overlayMonitor{
+				X:       int(mi.Monitor.Left),
+				Y:       int(mi.Monitor.Top),
+				W:       w,
+				H:       h,
+				Primary: (mi.Flags & monitorInfoPrimary) != 0,
+			})
+		}
+	}
+	return 1
+}
+
+// enumerateOverlayMonitors returns all connected monitors with the primary monitor first.
+func enumerateOverlayMonitors() []overlayMonitor {
+	initOverlayCallbacks()
+	st := &overlayEnumMonState{}
+	id := overlayEnumMonSeq.Add(1)
+	overlayEnumMonMap.Store(id, st)
+	defer overlayEnumMonMap.Delete(id)
+
+	procEnumDisplayMonitors.Call(0, 0, enumMonitorsCB, id)
+	monitors := st.monitors
+	if len(monitors) == 0 {
+		sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
+		sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
+		if int(sw) > 0 && int(sh) > 0 {
+			return []overlayMonitor{{X: 0, Y: 0, W: int(sw), H: int(sh), Primary: true}}
+		}
+		return nil
+	}
+	for i := range monitors {
+		if monitors[i].Primary && i != 0 {
+			monitors[0], monitors[i] = monitors[i], monitors[0]
+			break
+		}
+	}
+	return monitors
+}
+
+type monitorBorder struct {
+	hwnd     uintptr
+	rect     overlayMonitor
+	rendered bool
 }
 
 type winOverlay struct {
@@ -205,18 +289,22 @@ type winOverlay struct {
 	thickness int
 	idleMs    uint32
 
-	borderHwnd uintptr
-	pillHwnd   uintptr
-	kbHook     uintptr
-	fontClient uintptr
-	fontAction uintptr
-	fontKey    uintptr
-	fontStop   uintptr
-	screenW    int
-	screenH    int
+	hInst          uintptr
+	secBorderClass *uint16
+	borderHwnd     uintptr
+	borders        []monitorBorder
+	pillHwnd       uintptr
+	kbHook         uintptr
+	fontClient     uintptr
+	fontAction     uintptr
+	fontKey        uintptr
+	fontStop       uintptr
+	screenX        int
+	screenY        int
+	screenW        int
+	screenH        int
 
 	// UI-thread-only cached rendering state.
-	borderRendered        bool
 	pillRendered          bool
 	lastRenderedLabel     string
 	lastRenderedCancelled bool
@@ -241,7 +329,8 @@ type winOverlay struct {
 	once    sync.Once
 }
 
-// New starts the native Windows click-through glowing border and floating status pill overlay.
+// New starts the native Windows click-through glowing border (across all monitors) and
+// top-docked status pill overlay (centered on the primary monitor).
 func New(opts Options) Overlay {
 	if !opts.Enabled {
 		return noopOverlay{}
@@ -412,6 +501,92 @@ func (o *winOverlay) ensureTextScratch(screenDC uintptr, w, h int) bool {
 	return true
 }
 
+func (o *winOverlay) createSecondaryBorderWindow(m overlayMonitor) uintptr {
+	exStyle := uintptr(wsExLayered | wsExTransparent | wsExTopmost | wsExToolWindow | wsExNoActivate)
+	titleBorder, _ := windows.UTF16PtrFromString("Gemini PC Control Border")
+	hwnd, _, _ := procCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(o.secBorderClass)),
+		uintptr(unsafe.Pointer(titleBorder)),
+		wsPopup,
+		uintptr(int32(m.X)), uintptr(int32(m.Y)), uintptr(m.W), uintptr(m.H),
+		0, 0, o.hInst, 0,
+	)
+	if hwnd != 0 && o.opts.HideInCapture {
+		procSetWindowDisplayAffinity.Call(hwnd, wdaExclCap)
+	}
+	return hwnd
+}
+
+func (o *winOverlay) destroySecondaryBorders() {
+	for i := 1; i < len(o.borders); i++ {
+		if o.borders[i].hwnd != 0 {
+			procDestroyWindow.Call(o.borders[i].hwnd)
+			o.borders[i].hwnd = 0
+		}
+	}
+	if len(o.borders) > 1 {
+		o.borders = o.borders[:1]
+	}
+}
+
+func (o *winOverlay) syncMonitors() {
+	monitors := enumerateOverlayMonitors()
+	if len(monitors) == 0 || len(o.borders) == 0 {
+		return
+	}
+
+	// Skip rebuilding if monitor list matches exactly.
+	if len(monitors) == len(o.borders) {
+		same := true
+		for i, m := range monitors {
+			if o.borders[i].rect != m {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+
+	primary := monitors[0]
+	o.screenX, o.screenY, o.screenW, o.screenH = primary.X, primary.Y, primary.W, primary.H
+	o.borders[0].rect = primary
+	o.borders[0].rendered = false
+	o.pillRendered = false
+	procSetWindowPos.Call(
+		o.borderHwnd, hwndTopmost,
+		uintptr(int32(primary.X)), uintptr(int32(primary.Y)),
+		uintptr(primary.W), uintptr(primary.H),
+		swpNoActivate,
+	)
+
+	o.destroySecondaryBorders()
+	for _, m := range monitors[1:] {
+		hwnd := o.createSecondaryBorderWindow(m)
+		if hwnd != 0 {
+			o.borders = append(o.borders, monitorBorder{hwnd: hwnd, rect: m})
+		}
+	}
+
+	o.renderAllBorders(215)
+	o.mu.RLock()
+	vis := o.visible
+	o.mu.RUnlock()
+	if vis {
+		for _, mb := range o.borders {
+			procShowWindow.Call(mb.hwnd, swShowNoAct)
+			procSetWindowPos.Call(mb.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
+		}
+		if o.pillHwnd != 0 {
+			o.renderStatusBar()
+			procShowWindow.Call(o.pillHwnd, swShowNoAct)
+			procSetWindowPos.Call(o.pillHwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
+		}
+	}
+}
+
 func (o *winOverlay) runLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -428,16 +603,19 @@ func (o *winOverlay) runLoop() {
 	initOverlayCallbacks()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
-	sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
-	o.screenW, o.screenH = int(sw), int(sh)
-	if o.screenW <= 0 || o.screenH <= 0 {
+	o.hInst = hInst
+	monitors := enumerateOverlayMonitors()
+	if len(monitors) == 0 {
 		close(o.readyCh)
 		return
 	}
+	primary := monitors[0]
+	o.screenX, o.screenY, o.screenW, o.screenH = primary.X, primary.Y, primary.W, primary.H
 
 	borderClass, _ := windows.UTF16PtrFromString("GeminiPCMCPBorderOverlay")
+	secBorderClass, _ := windows.UTF16PtrFromString("GeminiPCMCPBorderOverlayMonitor")
 	pillClass, _ := windows.UTF16PtrFromString("GeminiPCMCPStatusPill")
+	o.secBorderClass = secBorderClass
 
 	wcBorder := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
@@ -446,6 +624,14 @@ func (o *winOverlay) runLoop() {
 		ClassName: borderClass,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcBorder)))
+
+	wcSecBorder := wndClassExW{
+		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
+		WndProc:   pillWndProcCB,
+		Instance:  hInst,
+		ClassName: secBorderClass,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcSecBorder)))
 
 	wcPill := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
@@ -462,31 +648,38 @@ func (o *winOverlay) runLoop() {
 		uintptr(unsafe.Pointer(borderClass)),
 		uintptr(unsafe.Pointer(titleBorder)),
 		wsPopup,
-		0, 0, uintptr(o.screenW), uintptr(o.screenH),
+		uintptr(int32(primary.X)), uintptr(int32(primary.Y)), uintptr(primary.W), uintptr(primary.H),
 		0, 0, hInst, 0,
 	)
 	if o.borderHwnd == 0 {
 		close(o.readyCh)
 		return
 	}
+	if o.opts.HideInCapture {
+		procSetWindowDisplayAffinity.Call(o.borderHwnd, wdaExclCap)
+	}
+
+	o.borders = make([]monitorBorder, 0, len(monitors))
+	o.borders = append(o.borders, monitorBorder{hwnd: o.borderHwnd, rect: primary})
+	for _, m := range monitors[1:] {
+		if hwnd := o.createSecondaryBorderWindow(m); hwnd != 0 {
+			o.borders = append(o.borders, monitorBorder{hwnd: hwnd, rect: m})
+		}
+	}
 
 	const initBarW, initBarH = 300, 30
-	barX := (o.screenW - initBarW) / 2
+	barX := primary.X + (primary.W-initBarW)/2
 	titlePill, _ := windows.UTF16PtrFromString("PC Control Status")
 	o.pillHwnd, _, _ = procCreateWindowExW.Call(
 		exStyle,
 		uintptr(unsafe.Pointer(pillClass)),
 		uintptr(unsafe.Pointer(titlePill)),
 		wsPopup,
-		uintptr(barX), 0, uintptr(initBarW), uintptr(initBarH),
+		uintptr(int32(barX)), uintptr(int32(primary.Y)), uintptr(initBarW), uintptr(initBarH),
 		0, 0, hInst, 0,
 	)
-
-	if o.opts.HideInCapture {
-		procSetWindowDisplayAffinity.Call(o.borderHwnd, wdaExclCap)
-		if o.pillHwnd != 0 {
-			procSetWindowDisplayAffinity.Call(o.pillHwnd, wdaExclCap)
-		}
+	if o.opts.HideInCapture && o.pillHwnd != 0 {
+		procSetWindowDisplayAffinity.Call(o.pillHwnd, wdaExclCap)
 	}
 
 	// Install low-level keyboard hook on this message-pump thread for physical Esc cancellation.
@@ -514,8 +707,8 @@ func (o *winOverlay) runLoop() {
 		o.fontClient, o.fontAction, o.fontKey, o.fontStop = 0, 0, 0, 0
 	}()
 
-	// Pre-render the initial soft inset vignette once.
-	o.renderBorder(215)
+	// Pre-render the initial soft inset vignette across all monitors once.
+	o.renderAllBorders(215)
 	close(o.readyCh)
 
 	var msg winMsg
@@ -537,22 +730,7 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmDisplayChange:
 		if ov != nil {
-			sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
-			sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
-			newW, newH := int(sw), int(sh)
-			if newW > 0 && newH > 0 && (newW != ov.screenW || newH != ov.screenH) {
-				ov.screenW, ov.screenH = newW, newH
-				ov.borderRendered = false
-				ov.pillRendered = false
-				procSetWindowPos.Call(ov.borderHwnd, hwndTopmost, 0, 0, uintptr(newW), uintptr(newH), swpNoActivate)
-				ov.renderBorder(215)
-				ov.mu.RLock()
-				vis := ov.visible
-				ov.mu.RUnlock()
-				if vis && ov.pillHwnd != 0 {
-					ov.renderStatusBar()
-				}
-			}
+			ov.syncMonitors()
 		}
 		return 0
 
@@ -566,13 +744,22 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			ov.mu.Unlock()
 			ov.visibleAtomic.Store(true)
 			if !wasVisible {
-				if !ov.borderRendered {
-					ov.renderBorder(215)
+				allRendered := true
+				for i := range ov.borders {
+					if !ov.borders[i].rendered {
+						allRendered = false
+						break
+					}
+				}
+				if !allRendered {
+					ov.renderAllBorders(215)
 				} else {
 					ov.updateBorderAlpha(215)
 				}
-				procShowWindow.Call(ov.borderHwnd, swShowNoAct)
-				procSetWindowPos.Call(ov.borderHwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
+				for _, mb := range ov.borders {
+					procShowWindow.Call(mb.hwnd, swShowNoAct)
+					procSetWindowPos.Call(mb.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
+				}
 				procSetTimer.Call(hwnd, timerPulseID, 55, 0)
 			}
 			if ov.pillHwnd != 0 {
@@ -601,7 +788,9 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				}
 				procKillTimer.Call(hwnd, timerIdleID)
 				procKillTimer.Call(hwnd, timerPulseID)
-				procShowWindow.Call(ov.borderHwnd, swHide)
+				for _, mb := range ov.borders {
+					procShowWindow.Call(mb.hwnd, swHide)
+				}
 				if ov.pillHwnd != 0 {
 					ov.renderStatusBar()
 					procShowWindow.Call(ov.pillHwnd, swShowNoAct)
@@ -647,6 +836,7 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				procUnhookWindowsHookEx.Call(ov.kbHook)
 				ov.kbHook = 0
 			}
+			ov.destroySecondaryBorders()
 			if ov.pillHwnd != 0 {
 				procDestroyWindow.Call(ov.pillHwnd)
 				ov.pillHwnd = 0
@@ -702,17 +892,25 @@ func (o *winOverlay) hideNow() {
 	procKillTimer.Call(o.borderHwnd, timerIdleID)
 	procKillTimer.Call(o.borderHwnd, timerPulseID)
 	procKillTimer.Call(o.borderHwnd, timerCancelHideID)
-	procShowWindow.Call(o.borderHwnd, swHide)
+	for _, mb := range o.borders {
+		procShowWindow.Call(mb.hwnd, swHide)
+	}
 	if o.pillHwnd != 0 {
 		procShowWindow.Call(o.pillHwnd, swHide)
 	}
 }
 
-// renderBorder builds a 32-bit premultiplied BGRA DIB with a soft inset vignette fading inward
-// from all 4 screen edges and commits it with UpdateLayeredWindow.
-func (o *winOverlay) renderBorder(constAlpha byte) {
-	w, h := o.screenW, o.screenH
-	if w <= 0 || h <= 0 {
+func (o *winOverlay) renderAllBorders(constAlpha byte) {
+	for i := range o.borders {
+		o.renderBorderWindow(&o.borders[i], constAlpha)
+	}
+}
+
+// renderBorderWindow builds a 32-bit premultiplied BGRA DIB with a soft inset vignette fading
+// inward from all 4 monitor edges and commits it to mb.hwnd with UpdateLayeredWindow.
+func (o *winOverlay) renderBorderWindow(mb *monitorBorder, constAlpha byte) {
+	w, h := mb.rect.W, mb.rect.H
+	if mb.hwnd == 0 || w <= 0 || h <= 0 {
 		return
 	}
 	glow := o.thickness * 4
@@ -837,7 +1035,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		}
 	}
 
-	ptDst := winPoint{X: 0, Y: 0}
+	ptDst := winPoint{X: int32(mb.rect.X), Y: int32(mb.rect.Y)}
 	sz := winSize{CX: int32(w), CY: int32(h)}
 	ptSrc := winPoint{X: 0, Y: 0}
 	blend := blendFunction{
@@ -846,7 +1044,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		AlphaFormat:         acSrcAlpha,
 	}
 	procUpdateLayeredWindow.Call(
-		o.borderHwnd,
+		mb.hwnd,
 		screenDC,
 		uintptr(unsafe.Pointer(&ptDst)),
 		uintptr(unsafe.Pointer(&sz)),
@@ -856,7 +1054,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		uintptr(unsafe.Pointer(&blend)),
 		ulwAlpha,
 	)
-	o.borderRendered = true
+	mb.rendered = true
 }
 
 func (o *winOverlay) updateBorderAlpha(alpha byte) {
@@ -865,12 +1063,16 @@ func (o *winOverlay) updateBorderAlpha(alpha byte) {
 		SourceConstantAlpha: alpha,
 		AlphaFormat:         acSrcAlpha,
 	}
-	procUpdateLayeredWindow.Call(
-		o.borderHwnd,
-		0, 0, 0, 0, 0, 0,
-		uintptr(unsafe.Pointer(&blend)),
-		ulwAlpha,
-	)
+	for _, mb := range o.borders {
+		if mb.hwnd != 0 {
+			procUpdateLayeredWindow.Call(
+				mb.hwnd,
+				0, 0, 0, 0, 0, 0,
+				uintptr(unsafe.Pointer(&blend)),
+				ulwAlpha,
+			)
+		}
+	}
 }
 
 // splitOverlayLabel splits "Client · Action" into client name and action text.
@@ -914,7 +1116,7 @@ func createSegoeFont(heightPx int, weight uint32) uintptr {
 
 // renderStatusBar renders a crisp, anti-aliased top-edge docked hardware tab (flush at y=0,
 // flat top edge, 6px bottom-only corners, hairline dividers, dynamic width, Esc keycap)
-// using UpdateLayeredWindow with per-pixel premultiplied alpha.
+// centered on the primary monitor using UpdateLayeredWindow with per-pixel premultiplied alpha.
 func (o *winOverlay) renderStatusBar() {
 	if o.pillHwnd == 0 || o.screenW <= 0 {
 		return
@@ -1245,8 +1447,8 @@ func (o *winOverlay) renderStatusBar() {
 		drawText(fontStop, "Stop", stopX, 0, stopW+2, barH, dtVCenter|dtSingleLine, 126, 132, 146)
 	}
 
-	barX := (o.screenW - barW) / 2
-	ptDst := winPoint{X: int32(barX), Y: 0}
+	barX := o.screenX + (o.screenW-barW)/2
+	ptDst := winPoint{X: int32(barX), Y: int32(o.screenY)}
 	sz := winSize{CX: int32(barW), CY: int32(barH)}
 	ptSrc := winPoint{X: 0, Y: 0}
 	blend := blendFunction{

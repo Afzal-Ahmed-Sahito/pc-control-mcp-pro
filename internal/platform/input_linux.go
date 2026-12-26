@@ -16,7 +16,23 @@ import (
 	"github.com/jezek/xgb/xtest"
 )
 
+const (
+	validLinuxMouseActions    = "move, click, double_click, right_click, middle_click, down, up, drag, scroll"
+	validLinuxKeyboardActions = "type_text, key_press, key_combo, key_down, key_up"
+)
+
 func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) error {
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "move", "click", "double_click", "right_click", "middle_click", "down", "up", "drag", "scroll":
+	default:
+		return fmt.Errorf("unsupported mouse action %q (valid: %s)", req.Action, validLinuxMouseActions)
+	}
+	button, err := linuxMouseButton(req.Button)
+	if err != nil {
+		return err
+	}
+
 	conn, screen, err := openX11()
 	if err != nil {
 		return err
@@ -29,7 +45,6 @@ func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) 
 	move := func(x, y int) error {
 		return b.moveMouse(ctx, conn, screen.Root, x, y)
 	}
-	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "move":
 		return move(req.X, req.Y)
@@ -37,22 +52,22 @@ func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) 
 		if err := move(req.X, req.Y); err != nil {
 			return err
 		}
-		button := byte(1)
+		clickButton := byte(1)
 		switch action {
 		case "right_click":
-			button = 3
+			clickButton = 3
 		case "middle_click":
-			button = 2
+			clickButton = 2
 		}
 		clicks := 1
 		if action == "double_click" {
 			clicks = 2
 		}
 		for i := 0; i < clicks; i++ {
-			if err := fakeX11Input(conn, xproto.ButtonPress, button, screen.Root, 0, 0); err != nil {
+			if err := fakeX11Input(conn, xproto.ButtonPress, clickButton, screen.Root, 0, 0); err != nil {
 				return err
 			}
-			if err := fakeX11Input(conn, xproto.ButtonRelease, button, screen.Root, 0, 0); err != nil {
+			if err := fakeX11Input(conn, xproto.ButtonRelease, clickButton, screen.Root, 0, 0); err != nil {
 				return err
 			}
 			if i < clicks-1 {
@@ -66,20 +81,12 @@ func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) 
 		if err := move(req.X, req.Y); err != nil {
 			return err
 		}
-		button, err := linuxMouseButton(req.Button)
-		if err != nil {
-			return err
-		}
 		eventType := byte(xproto.ButtonPress)
 		if action == "up" {
 			eventType = xproto.ButtonRelease
 		}
 		return fakeX11Input(conn, eventType, button, screen.Root, 0, 0)
 	case "drag":
-		button, err := linuxMouseButton(req.Button)
-		if err != nil {
-			return err
-		}
 		if err := move(req.X, req.Y); err != nil {
 			return err
 		}
@@ -104,24 +111,24 @@ func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) 
 		if delta > 1000 || delta < -1000 {
 			return errors.New("scroll delta exceeds the 1000-notch X11 limit")
 		}
-		button := byte(4)
+		scrollButton := byte(4)
 		if delta < 0 {
-			button = 5
+			scrollButton = 5
 			delta = -delta
 		}
 		for i := 0; i < delta; i++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			xtest.FakeInput(conn, xproto.ButtonPress, button, xproto.TimeCurrentTime, screen.Root, 0, 0, 0)
+			xtest.FakeInput(conn, xproto.ButtonPress, scrollButton, xproto.TimeCurrentTime, screen.Root, 0, 0, 0)
 			if i == delta-1 {
-				return fakeX11Input(conn, xproto.ButtonRelease, button, screen.Root, 0, 0)
+				return fakeX11Input(conn, xproto.ButtonRelease, scrollButton, screen.Root, 0, 0)
 			}
-			xtest.FakeInput(conn, xproto.ButtonRelease, button, xproto.TimeCurrentTime, screen.Root, 0, 0, 0)
+			xtest.FakeInput(conn, xproto.ButtonRelease, scrollButton, xproto.TimeCurrentTime, screen.Root, 0, 0, 0)
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported mouse action %q", req.Action)
+		return fmt.Errorf("unsupported mouse action %q (valid: %s)", req.Action, validLinuxMouseActions)
 	}
 }
 
@@ -186,7 +193,7 @@ func linuxMouseButton(name string) (byte, error) {
 	case "right":
 		return 3, nil
 	default:
-		return 0, fmt.Errorf("unsupported mouse button %q", name)
+		return 0, fmt.Errorf("unsupported mouse button %q (valid: left, right, middle)", name)
 	}
 }
 
@@ -195,7 +202,8 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 		return err
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "type_text" {
+	switch action {
+	case "type_text":
 		if req.Text == "" {
 			return nil
 		}
@@ -203,9 +211,11 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 			return b.typeASCIIText(ctx, req.Text)
 		}
 		return b.typeUnicodeText(ctx, req.Text)
+	case "key_press", "key_down", "key_up", "key_combo":
+		return b.sendKeyboardAction(ctx, req)
+	default:
+		return fmt.Errorf("unsupported keyboard action %q (valid: %s)", req.Action, validLinuxKeyboardActions)
 	}
-
-	return b.sendKeyboardAction(ctx, req)
 }
 
 func (b *linuxBackend) sendKeyboardAction(ctx context.Context, req KeyboardActionRequest) error {
@@ -264,55 +274,66 @@ func (b *linuxBackend) sendKeyboardAction(ctx context.Context, req KeyboardActio
 		}
 		return fakeX11Input(conn, eventType, key, screen.Root, 0, 0)
 	case "key_combo":
-		if len(req.Keys) == 0 {
-			return errors.New("keys list is required for key_combo")
+		keycodes, err := resolveX11KeyCombo(mapping, req.Keys)
+		if err != nil {
+			return err
 		}
-		type keyStroke struct {
-			keycode byte
-		}
-		keys := make([]keyStroke, 0, len(req.Keys))
-		explicitShift := false
-		needsShift := false
-		for _, name := range req.Keys {
-			keysym, err := linuxKeySym(name)
-			if err != nil {
-				return err
-			}
-			if keysym == 0xffe1 || keysym == 0xffe2 {
-				explicitShift = true
-			}
-			keycode, keyNeedsShift, err := mapping.keycode(keysym)
-			if err != nil {
-				return err
-			}
-			needsShift = needsShift || keyNeedsShift
-			keys = append(keys, keyStroke{keycode: keycode})
-		}
-		pressShift := needsShift && !explicitShift
-		var shift byte
-		if pressShift {
-			shift, _, err = mapping.keycode(0xffe1)
-			if err != nil {
-				return err
-			}
-		}
-		pressed := make([]byte, 0, len(keys)*2)
-		if pressShift {
-			if err := fakeX11Input(conn, xproto.KeyPress, shift, screen.Root, 0, 0); err != nil {
-				return err
-			}
-			pressed = append(pressed, shift)
-		}
-		for _, key := range keys {
-			if err := fakeX11Input(conn, xproto.KeyPress, key.keycode, screen.Root, 0, 0); err != nil {
+		pressed := make([]byte, 0, len(keycodes))
+		for _, kc := range keycodes {
+			if err := fakeX11Input(conn, xproto.KeyPress, kc, screen.Root, 0, 0); err != nil {
 				return errors.Join(err, releaseX11Keys(conn, screen.Root, pressed))
 			}
-			pressed = append(pressed, key.keycode)
+			pressed = append(pressed, kc)
 		}
 		return releaseX11Keys(conn, screen.Root, pressed)
 	default:
-		return fmt.Errorf("unsupported keyboard action %q", req.Action)
+		return fmt.Errorf("unsupported keyboard action %q (valid: %s)", req.Action, validLinuxKeyboardActions)
 	}
+}
+
+func linuxComboKeySym(raw string) (xproto.Keysym, error) {
+	keysym, err := linuxKeySym(raw)
+	if err != nil {
+		return 0, err
+	}
+	// Map uppercase ASCII letters to lowercase in combos so ["ctrl", "C"] does
+	// not implicitly inject Shift; Shift is only held when explicitly requested.
+	if keysym >= 'A' && keysym <= 'Z' {
+		return keysym + ('a' - 'A'), nil
+	}
+	return keysym, nil
+}
+
+func resolveX11KeyCombo(mapping x11KeyboardMapping, names []string) ([]byte, error) {
+	if len(names) == 0 {
+		return nil, errors.New("keys list is required for key_combo")
+	}
+	keys := make([]byte, 0, len(names))
+	explicitShift := false
+	needsShift := false
+	for _, name := range names {
+		keysym, err := linuxComboKeySym(name)
+		if err != nil {
+			return nil, err
+		}
+		if keysym == 0xffe1 || keysym == 0xffe2 {
+			explicitShift = true
+		}
+		keycode, keyNeedsShift, err := mapping.keycode(keysym)
+		if err != nil {
+			return nil, err
+		}
+		needsShift = needsShift || keyNeedsShift
+		keys = append(keys, keycode)
+	}
+	if needsShift && !explicitShift {
+		shift, _, err := mapping.keycode(0xffe1)
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte{shift}, keys...), nil
+	}
+	return keys, nil
 }
 
 func isASCIIText(text string) bool {
@@ -561,9 +582,16 @@ var linuxKeySymbols = map[string]xproto.Keysym{
 	"insert": 0xff63, "ins": 0xff63, "home": 0xff50, "end": 0xff57,
 	"pageup": 0xff55, "pgup": 0xff55, "pagedown": 0xff56, "pgdn": 0xff56,
 	"up": 0xff52, "down": 0xff54, "left": 0xff51, "right": 0xff53,
-	"apps": 0xff67,
-	"add":  0xffab, "subtract": 0xffad, "multiply": 0xffaa, "divide": 0xffaf,
-	"capslock": 0xffe5, "printscreen": 0xff61, "prtsc": 0xff61,
+	"apps": 0xff67, "menu": 0xff67,
+	"add": 0xffab, "subtract": 0xffad, "multiply": 0xffaa, "divide": 0xffaf,
+	"numpad_add": 0xffab, "numpad_subtract": 0xffad, "numpad_multiply": 0xffaa, "numpad_divide": 0xffaf,
+	"decimal": 0xffae, "numpad_decimal": 0xffae,
+	"minus": '-', "dash": '-', "underscore": '_',
+	"plus": '+', "equal": '=', "equals": '=',
+	"lbracket": '[', "rbracket": ']', "backslash": '\\',
+	"semicolon": ';', "quote": '\'', "comma": ',',
+	"period": '.', "slash": '/', "backtick": '`',
+	"capslock": 0xffe5, "printscreen": 0xff61, "prtsc": 0xff61, "prtscn": 0xff61, "print": 0xff61,
 	"volume_mute": 0x1008ff12, "mute": 0x1008ff12,
 	"volume_down": 0x1008ff11, "volume_up": 0x1008ff13,
 	"media_next": 0x1008ff17, "next": 0x1008ff17,
@@ -573,14 +601,17 @@ var linuxKeySymbols = map[string]xproto.Keysym{
 }
 
 func linuxKeySym(raw string) (xproto.Keysym, error) {
-	raw = strings.TrimSpace(raw)
-	if len([]rune(raw)) == 1 {
-		r := []rune(raw)[0]
+	if raw == " " {
+		return 0x20, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len([]rune(trimmed)) == 1 {
+		r := []rune(trimmed)[0]
 		if r >= 0x20 && r <= 0x7e {
 			return xproto.Keysym(r), nil
 		}
 	}
-	key := strings.ToLower(raw)
+	key := strings.ToLower(trimmed)
 	if symbol, ok := linuxKeySymbols[key]; ok {
 		return symbol, nil
 	}

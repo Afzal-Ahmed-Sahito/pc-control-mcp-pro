@@ -335,7 +335,7 @@ func (b *linuxBackend) MediaControl(ctx context.Context, action string, steps in
 		}
 		return runDesktopCommand(ctx, "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", delta)
 	default:
-		return fmt.Errorf("unsupported media_control action %q", action)
+		return fmt.Errorf("unsupported media_control action %q (valid: play_pause, play, pause, next, prev, previous, stop, mute, volume_up, volume_down)", action)
 	}
 }
 
@@ -554,7 +554,7 @@ func (b *linuxBackend) PowerAction(ctx context.Context, action string, brightnes
 		}
 		return runDesktopCommand(ctx, "brightnessctl", "set", fmt.Sprintf("%d%%", brightness))
 	default:
-		return fmt.Errorf("unsupported power action %q", action)
+		return fmt.Errorf("unsupported power action %q (valid: lock, sleep, brightness)", action)
 	}
 }
 

@@ -1,6 +1,6 @@
 # Local MCP clients (stdio mode)
 
-When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need a tunnel or OAuth. Run `gemini-pc-mcp` with `--transport stdio` so the client launches it directly over stdin/stdout. On Linux, use the Linux binary path and start the client from your X11 desktop session for GUI tools.
+When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need a tunnel or OAuth. Run `gemini-pc-mcp` with `--transport stdio` so the client launches it directly over stdin/stdout. Published release archives target Windows and Linux/X11; Wayland desktop control and macOS desktop control are currently unsupported (the macOS backend is stubbed). On Linux, use the Linux binary path and start the client from your X11 desktop session for GUI tools.
 
 Linux command example:
 

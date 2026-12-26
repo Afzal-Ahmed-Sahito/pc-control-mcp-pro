@@ -68,3 +68,20 @@ func TestTrayLifecycle(t *testing.T) {
 		t.Error("expected activeTray global to be cleared after Close()")
 	}
 }
+
+func TestNoopTrayAndPopupMenuHelper(t *testing.T) {
+	var nt noopTray
+	nt.Refresh()
+	if err := nt.Close(); err != nil {
+		t.Fatalf("noopTray.Close: %v", err)
+	}
+
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		t.Fatal("CreatePopupMenu returned 0")
+	}
+	defer procDestroyMenu.Call(menu)
+	appendMenuItem(menu, mfGrayed|mfString, 0, "Header")
+	appendMenuItem(menu, mfSeparator, 0, "")
+	appendMenuItem(menu, mfString, cmdQuit, "Quit")
+}
