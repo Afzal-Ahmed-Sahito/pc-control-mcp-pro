@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -32,15 +34,21 @@ type Dependencies struct {
 // ToolInvoker executes a registered tool with decoded JSON-style arguments.
 type ToolInvoker func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error)
 
+type preparedToolCall func(ctx context.Context) (*mcp.CallToolResult, error)
+type toolPreparer func(args map[string]any) (preparedToolCall, error)
+
 type registeredTool struct {
-	invoker  ToolInvoker
+	prepare  toolPreparer
 	readOnly bool
 }
 
-// Registry maps tool names to their policy-wrapped invokers so meta-tools can dispatch calls.
+// Registry maps tool names to their policy-wrapped invokers so meta-tools can dispatch calls,
+// and tracks shutdown cleanup callbacks registered by tool packs.
 type Registry struct {
 	mu       sync.RWMutex
 	invokers map[string]registeredTool
+	cleanups []func()
+	closed   bool
 }
 
 // NewRegistry creates an empty tool registry.
@@ -48,19 +56,68 @@ func NewRegistry() *Registry {
 	return &Registry{invokers: make(map[string]registeredTool)}
 }
 
-func (r *Registry) add(name string, readOnly bool, inv ToolInvoker) {
+// RegisterCleanup registers a cleanup function to be invoked when Close is called.
+// If the registry is already closed, fn is invoked immediately.
+func (r *Registry) RegisterCleanup(fn func()) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		fn()
+		return
+	}
+	r.cleanups = append(r.cleanups, fn)
+	r.mu.Unlock()
+}
+
+// Close invokes all registered cleanup functions safely in reverse registration order.
+// It is idempotent and safe to call multiple times or on a nil Registry.
+func (r *Registry) Close() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	r.invokers[name] = registeredTool{invoker: inv, readOnly: readOnly}
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	fns := r.cleanups
+	r.cleanups = nil
+	r.mu.Unlock()
+
+	for i := len(fns) - 1; i >= 0; i-- {
+		if fn := fns[i]; fn != nil {
+			fn()
+		}
+	}
+}
+
+func (r *Registry) add(name string, readOnly bool, inv ToolInvoker) {
+	if r == nil {
+		return
+	}
+	r.addPrepared(name, readOnly, func(args map[string]any) (preparedToolCall, error) {
+		return func(ctx context.Context) (*mcp.CallToolResult, error) {
+			return inv(ctx, args)
+		}, nil
+	})
+}
+
+func (r *Registry) addPrepared(name string, readOnly bool, prep toolPreparer) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.invokers[name] = registeredTool{prepare: prep, readOnly: readOnly}
 	r.mu.Unlock()
 }
 
-// invoke runs a registered tool by name. found is false when the tool is not registered
-// (unknown name or hidden by the active policy profile). When readOnlyOnly is true,
-// non-read-only tools are rejected before execution.
-func (r *Registry) invoke(ctx context.Context, name string, args map[string]any, readOnlyOnly bool) (res *mcp.CallToolResult, found bool, err error) {
+// prepareCall validates that name is registered, permitted under readOnlyOnly, and that args
+// satisfy the tool's input JSON schema, returning a ready-to-run closure.
+func (r *Registry) prepareCall(name string, args map[string]any, readOnlyOnly bool) (call preparedToolCall, found bool, err error) {
 	if r == nil {
 		return nil, false, nil
 	}
@@ -73,7 +130,19 @@ func (r *Registry) invoke(ctx context.Context, name string, args map[string]any,
 	if readOnlyOnly && !entry.readOnly {
 		return nil, true, fmt.Errorf("tool %q is not read-only; use batch for write or exec tools", name)
 	}
-	res, err = entry.invoker(ctx, args)
+	call, err = entry.prepare(args)
+	return call, true, err
+}
+
+// invoke runs a registered tool by name. found is false when the tool is not registered
+// (unknown name or hidden by the active policy profile). When readOnlyOnly is true,
+// non-read-only tools are rejected before execution.
+func (r *Registry) invoke(ctx context.Context, name string, args map[string]any, readOnlyOnly bool) (res *mcp.CallToolResult, found bool, err error) {
+	call, found, err := r.prepareCall(name, args, readOnlyOnly)
+	if !found || err != nil {
+		return nil, found, err
+	}
+	res, err = call(ctx)
 	return res, true, err
 }
 
@@ -141,13 +210,32 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 // BoolPtr returns a pointer to b (convenience for ToolAnnotations.DestructiveHint / OpenWorldHint).
 func BoolPtr(b bool) *bool { return &b }
 
-// stripDuplicateTitle removes the duplicated annotations.title (top-level Tool.Title wins per MCP spec)
-// so tools/list carries every label once.
-func stripDuplicateTitle(tool *mcp.Tool) *mcp.Tool {
+// InputSchemaWithEnums generates the JSON Schema for In and attaches "enum" constraints
+// to the named top-level properties. Use this on mcp.Tool.InputSchema so both tools/list
+// and server-side validation enforce allowed literal values.
+func InputSchemaWithEnums[In any](enums map[string][]any) *jsonschema.Schema {
+	s, err := jsonschema.For[In](nil)
+	if err != nil || s == nil {
+		return nil
+	}
+	for prop, vals := range enums {
+		if ps, ok := s.Properties[prop]; ok && ps != nil {
+			ps.Enum = vals
+		}
+	}
+	return s
+}
+
+// normalizeToolMetadata removes the duplicated annotations.title (top-level Tool.Title wins per MCP spec)
+// and ensures all read-only tools emit destructiveHint: false consistently.
+func normalizeToolMetadata(tool *mcp.Tool) *mcp.Tool {
 	t := *tool
 	if t.Annotations != nil {
 		a := *t.Annotations
 		a.Title = ""
+		if a.ReadOnlyHint && a.DestructiveHint == nil {
+			a.DestructiveHint = BoolPtr(false)
+		}
 		t.Annotations = &a
 	}
 	return &t
@@ -160,16 +248,112 @@ func clientIDFromContext(ctx context.Context) string {
 	return "local-stdio"
 }
 
+var sensitiveAuditKeyNeedles = []string{
+	"text",
+	"content",
+	"password",
+	"passphrase",
+	"secret",
+	"token",
+	"env",
+}
+
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+	limit := len(haystack) - n
+	first := lowerNeedle[0]
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			hc := haystack[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitiveAuditKey(raw []byte) bool {
+	// Fall back to full JSON unmarshaling if unicode escapes appear (e.g. \u0074ext).
+	if bytes.Contains(raw, []byte(`\u`)) {
+		return true
+	}
+	for _, needle := range sensitiveAuditKeyNeedles {
+		if containsFoldASCII(raw, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // summarizeAuditArgs formats tool input arguments for audit logs with sensitive fields redacted.
 func summarizeAuditArgs(raw []byte) string {
-	if len(raw) == 0 || string(raw) == "{}" || string(raw) == "null" {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("{}")) || bytes.Equal(raw, []byte("null")) {
 		return "{}"
+	}
+	if !hasSensitiveAuditKey(raw) {
+		return string(raw)
 	}
 	var obj any
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return string(raw)
 	}
 	redacted, changed := redactAuditValue(obj)
+	if !changed {
+		return string(raw)
+	}
+	b, err := json.Marshal(redacted)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
+}
+
+func cloneForRedaction(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, fv := range val {
+			cp[k] = cloneForRedaction(fv)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, elem := range val {
+			cp[i] = cloneForRedaction(elem)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func summarizeAuditMap(args map[string]any, raw []byte) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	if !hasSensitiveAuditKey(raw) {
+		return string(raw)
+	}
+	redacted, changed := redactAuditValue(cloneForRedaction(args))
 	if !changed {
 		return string(raw)
 	}
@@ -226,25 +410,32 @@ func redactAuditValue(v any) (any, bool) {
 	}
 }
 
-// decodeInvoker adapts a typed handler to raw map arguments for Registry dispatch.
-// It mirrors the MCP SDK's typed input path (including JSON Schema validation of required
-// fields) so subcalls dispatched by batch reject invalid arguments the same way direct calls do.
-func decodeInvoker[In any](name string, run func(context.Context, In, []byte) (*mcp.CallToolResult, error)) ToolInvoker {
-	rt := reflect.TypeFor[In]()
-	for rt.Kind() == reflect.Pointer {
-		rt = rt.Elem()
-	}
+// decodePreparer validates raw map arguments against the tool's JSON Schema (including custom
+// InputSchema enum constraints) and decodes them into In once, returning a ready-to-run closure.
+func decodePreparer[In any](
+	name string,
+	customSchema any,
+	run func(context.Context, In, []byte, string) (*mcp.CallToolResult, error),
+) toolPreparer {
 	var resolved *jsonschema.Resolved
 	var schemaErr error
-	if rt != reflect.TypeFor[any]() {
-		var schema *jsonschema.Schema
-		schema, schemaErr = jsonschema.ForType(rt, &jsonschema.ForOptions{})
-		if schemaErr == nil && schema != nil {
-			resolved, schemaErr = schema.Resolve(&jsonschema.ResolveOptions{ValidateDefaults: true})
+	if s, ok := customSchema.(*jsonschema.Schema); ok && s != nil {
+		resolved, schemaErr = s.Resolve(&jsonschema.ResolveOptions{ValidateDefaults: true})
+	} else {
+		rt := reflect.TypeFor[In]()
+		for rt.Kind() == reflect.Pointer {
+			rt = rt.Elem()
+		}
+		if rt != reflect.TypeFor[any]() {
+			var schema *jsonschema.Schema
+			schema, schemaErr = jsonschema.ForType(rt, &jsonschema.ForOptions{})
+			if schemaErr == nil && schema != nil {
+				resolved, schemaErr = schema.Resolve(&jsonschema.ResolveOptions{ValidateDefaults: true})
+			}
 		}
 	}
 
-	return func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error) {
+	return func(args map[string]any) (preparedToolCall, error) {
 		if schemaErr != nil {
 			return nil, fmt.Errorf("invalid schema for %s: %w", name, schemaErr)
 		}
@@ -255,7 +446,9 @@ func decodeInvoker[In any](name string, run func(context.Context, In, []byte) (*
 				}
 			}
 			var zero In
-			return run(ctx, zero, []byte("{}"))
+			return func(ctx context.Context) (*mcp.CallToolResult, error) {
+				return run(ctx, zero, []byte("{}"), "{}")
+			}, nil
 		}
 		if resolved != nil {
 			if err := resolved.Validate(args); err != nil {
@@ -270,8 +463,70 @@ func decodeInvoker[In any](name string, run func(context.Context, In, []byte) (*
 		if err := json.Unmarshal(b, &input); err != nil {
 			return nil, fmt.Errorf("invalid arguments for %s: %w", name, err)
 		}
-		return run(ctx, input, b)
+		summary := summarizeAuditMap(args, b)
+		return func(ctx context.Context) (*mcp.CallToolResult, error) {
+			return run(ctx, input, b, summary)
+		}, nil
 	}
+}
+
+// beginToolContext starts a cancellable tool/resource context tied to CancelController
+// and (when present) the outer HTTP request's Done() channel.
+func beginToolContext(ctx context.Context, cc *CancelController) (context.Context, func(), *atomic.Bool, error) {
+	callCtx, cancelDone, err := cc.Begin(ctx)
+	if err != nil {
+		return nil, func() {}, nil, err
+	}
+	var httpDisconnected atomic.Bool
+	httpDone := HTTPRequestDone(ctx)
+	if httpDone == nil {
+		return callCtx, cancelDone, &httpDisconnected, nil
+	}
+
+	select {
+	case <-httpDone:
+		httpDisconnected.Store(true)
+		cancelDone()
+		return nil, func() {}, &httpDisconnected, context.Canceled
+	default:
+	}
+
+	reqCtx, reqCancel := context.WithCancel(callCtx)
+	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-httpDone:
+			httpDisconnected.Store(true)
+			reqCancel()
+		case <-watchStop:
+		}
+	}()
+
+	cleanup := func() {
+		close(watchStop)
+		<-watchDone
+		reqCancel()
+		cancelDone()
+	}
+	return reqCtx, cleanup, &httpDisconnected, nil
+}
+
+func classifyCancelError(outerCtx, callCtx context.Context, httpDisconnected *atomic.Bool, pol *policy.Engine, err error) error {
+	if err == nil {
+		return nil
+	}
+	if httpDisconnected != nil && httpDisconnected.Load() {
+		return context.Canceled
+	}
+	if callCtx.Err() != nil && outerCtx.Err() == nil {
+		if pol != nil && pol.Paused() {
+			return policy.ErrPaused
+		}
+		return ErrUserCancelled
+	}
+	return err
 }
 
 func registerTool[In any](
@@ -291,19 +546,32 @@ func registerTool[In any](
 		}
 	}
 
-	invokeWithRaw := func(ctx context.Context, input In, rawArgs []byte) (*mcp.CallToolResult, error) {
+	isBatch := tool.Name == "batch" || tool.Name == "batch_read"
+
+	invokeWithRaw := func(ctx context.Context, input In, rawArgs []byte, precomputedSummary string) (*mcp.CallToolResult, error) {
 		start := time.Now()
 		clientID := clientIDFromContext(ctx)
 
-		if rawArgs == nil {
-			if b, err := json.Marshal(input); err == nil {
-				rawArgs = b
+		argsSummary := precomputedSummary
+		if argsSummary == "" {
+			if rawArgs == nil {
+				if b, err := json.Marshal(input); err == nil {
+					rawArgs = b
+				}
 			}
+			argsSummary = summarizeAuditArgs(rawArgs)
 		}
-		argsSummary := summarizeAuditArgs(rawArgs)
 
 		if deps.Policy != nil {
-			if err := deps.Policy.CheckTool(tool.Name, readOnly); err != nil {
+			var polErr error
+			if isBatch {
+				// Outer batch wrappers enforce pause/profile/disabled without consuming a
+				// rate-limit token; each subcall consumes its own token (N instead of N+1).
+				polErr = deps.Policy.CheckToolNoRateLimit(tool.Name, readOnly)
+			} else {
+				polErr = deps.Policy.CheckTool(tool.Name, readOnly)
+			}
+			if polErr != nil {
 				recordAudit(policy.AuditEvent{
 					ClientID:   clientID,
 					Transport:  deps.Transport,
@@ -311,13 +579,13 @@ func registerTool[In any](
 					Args:       argsSummary,
 					DurationMs: time.Since(start).Milliseconds(),
 					OK:         false,
-					Error:      err.Error(),
+					Error:      polErr.Error(),
 				})
-				return nil, err
+				return nil, polErr
 			}
 		}
 
-		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		callCtx, done, httpDisconnected, cancelErr := beginToolContext(ctx, deps.Cancel)
 		if cancelErr != nil {
 			recordAudit(policy.AuditEvent{
 				ClientID:   clientID,
@@ -337,9 +605,7 @@ func registerTool[In any](
 		}
 
 		res, err := handler(callCtx, input)
-		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
-			err = ErrUserCancelled
-		}
+		err = classifyCancelError(ctx, callCtx, httpDisconnected, deps.Policy, err)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -355,13 +621,17 @@ func registerTool[In any](
 		return res, err
 	}
 
-	if tool.Name != "batch" && tool.Name != "batch_read" {
-		deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invokeWithRaw))
+	if !isBatch {
+		deps.Registry.addPrepared(tool.Name, readOnly, decodePreparer(tool.Name, tool.InputSchema, invokeWithRaw))
 	}
 
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, normalizeToolMetadata(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
 		ctx = attachSessionClient(ctx, req)
-		res, err := invokeWithRaw(ctx, input, nil)
+		var rawArgs []byte
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			rawArgs = req.Params.Arguments
+		}
+		res, err := invokeWithRaw(ctx, input, rawArgs, "")
 		return res, nil, err
 	})
 }
@@ -455,7 +725,7 @@ func RegisterResource(
 			}
 		}
 
-		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		callCtx, done, httpDisconnected, cancelErr := beginToolContext(ctx, deps.Cancel)
 		if cancelErr != nil {
 			recordAudit(cancelErr)
 			return nil, cancelErr
@@ -463,9 +733,7 @@ func RegisterResource(
 		defer done()
 
 		out, err := handler(callCtx, req)
-		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
-			err = ErrUserCancelled
-		}
+		err = classifyCancelError(ctx, callCtx, httpDisconnected, deps.Policy, err)
 		recordAudit(err)
 		return out, err
 	})

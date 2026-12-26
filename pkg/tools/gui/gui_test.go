@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -350,12 +351,14 @@ func callGUIBatch(t *testing.T, capture captureTestPlatform, args map[string]any
 
 type fullGUITestPlatform struct {
 	captureTestPlatform
-	displays   []platform.DisplayInfo
-	mouseCalls []platform.MouseActionRequest
-	keyCalls   []platform.KeyboardActionRequest
-	uiElems    []platform.UIElement
-	inspectErr error
-	onMouse    func(platform.MouseActionRequest)
+	displays     []platform.DisplayInfo
+	mouseCalls   []platform.MouseActionRequest
+	keyCalls     []platform.KeyboardActionRequest
+	uiElems      []platform.UIElement
+	inspectErr   error
+	inspectCalls int
+	onMouse      func(platform.MouseActionRequest)
+	onInspect    func(int) ([]platform.UIElement, error)
 }
 
 func (p *fullGUITestPlatform) ListDisplays(context.Context) ([]platform.DisplayInfo, error) {
@@ -376,6 +379,11 @@ func (p *fullGUITestPlatform) KeyboardAction(_ context.Context, req platform.Key
 }
 
 func (p *fullGUITestPlatform) InspectUI(_ context.Context, _ platform.UIInspectOptions) ([]platform.UIElement, string, error) {
+	p.inspectCalls++
+	if p.onInspect != nil {
+		elems, err := p.onInspect(p.inspectCalls)
+		return elems, "TestWindow", err
+	}
 	return p.uiElems, "TestWindow", p.inspectErr
 }
 
@@ -519,5 +527,238 @@ func TestGUIToolsCoordSpaceValidationPreValidationPauseAndBatchReadSaveTemp(t *t
 		if strings.Contains(ev.Args, "hunter2-secret") {
 			t.Fatalf("keyboard_action leaked typed text into audit log: %+v", ev)
 		}
+	}
+
+	// 8. BUG-L3: screen_capture rejects partial/negative crop regions.
+	for _, args := range []map[string]any{
+		{"region_w": 200, "region_h": 0},
+		{"region_w": 0, "region_h": 200},
+		{"region_w": -10, "region_h": 50},
+		{"region_w": 50, "region_h": -10},
+	} {
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "screen_capture", Arguments: args})
+		if err != nil || !res.IsError {
+			t.Fatalf("expected partial crop %v to fail, err=%v res=%+v", args, err, res)
+		}
+	}
+
+	// 9. BUG-L7: mouse_action rejects invalid button before calling platform.
+	plat.mouseCalls = nil
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mouse_action",
+		Arguments: map[string]any{"action": "down", "x": 1, "y": 2, "button": "bogus_btn"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected invalid button error, err=%v res=%+v", err, res)
+	}
+	if len(plat.mouseCalls) != 0 {
+		t.Fatal("invalid mouse button must fail before calling MouseAction")
+	}
+
+	// 10. BUG-L5: ui_click validates action BEFORE calling InspectUI.
+	plat.inspectCalls = 0
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "ui_click",
+		Arguments: map[string]any{"name": "Save", "action": "triple_click"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected invalid ui_click action to fail, err=%v res=%+v", err, res)
+	}
+	if plat.inspectCalls != 0 {
+		t.Fatalf("ui_click called InspectUI %d times before validating action", plat.inspectCalls)
+	}
+
+	// 11. BUG-L6: gui_batch pre-validates keyboard key/keys before executing step 1.
+	for _, badStep := range []map[string]any{
+		{"type": "key_press", "key": ""},
+		{"type": "key_press", "key": "not_a_key"},
+		{"type": "key_down", "key": ""},
+		{"type": "key_up", "key": "bogus_key"},
+		{"type": "key_combo"},
+		{"type": "key_combo", "keys": []any{}},
+		{"type": "key_combo", "keys": []any{"ctrl", ""}},
+		{"type": "key_combo", "keys": []any{"ctrl", "not_a_key"}},
+	} {
+		plat.mouseCalls = nil
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name: "gui_batch",
+			Arguments: map[string]any{
+				"actions": []any{
+					map[string]any{"type": "click", "x": 10, "y": 10},
+					badStep,
+				},
+			},
+		})
+		if err != nil || !res.IsError {
+			t.Fatalf("expected gui_batch pre-validation failure for %v, err=%v res=%+v", badStep, err, res)
+		}
+		if len(plat.mouseCalls) != 0 {
+			t.Fatalf("step 1 executed before invalid keyboard step %v failed", badStep)
+		}
+	}
+
+	// Literal space key passes gui_batch pre-validation and executes.
+	plat.keyCalls = nil
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gui_batch",
+		Arguments: map[string]any{
+			"actions": []any{
+				map[string]any{"type": "key_press", "key": " "},
+				map[string]any{"type": "key_combo", "keys": []any{"ctrl", "a"}},
+				map[string]any{"type": "type_text", "text": "hi"},
+				map[string]any{"type": "ui_click", "name": "Save"},
+				map[string]any{"type": "ui_wait", "name": "Save", "ms": 500},
+				map[string]any{"type": "wait", "ms": 1},
+			},
+			"step_delay_ms": 1,
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("valid gui_batch failed: err=%v res=%+v", err, res)
+	}
+	if len(plat.keyCalls) != 3 {
+		t.Fatalf("expected 3 keyboard calls, got %d", len(plat.keyCalls))
+	}
+
+	// 12. screen_capture followed by screenshot-space mouse_action drag maps both endpoints.
+	if res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "screen_capture", Arguments: map[string]any{}}); err != nil || res.IsError {
+		t.Fatalf("screen_capture failed: err=%v res=%+v", err, res)
+	}
+	plat.mouseCalls = nil
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mouse_action",
+		Arguments: map[string]any{"action": "drag", "x": 10, "y": 20, "end_x": 30, "end_y": 40, "coord_space": "screenshot"},
+	})
+	if err != nil || res.IsError || len(plat.mouseCalls) != 1 {
+		t.Fatalf("screenshot drag failed: err=%v res=%+v calls=%+v", err, res, plat.mouseCalls)
+	}
+	// Origin=(100,50), Scale=(2,2) => (10,20)->(120,90) and (30,40)->(160,130).
+	gotDrag := plat.mouseCalls[0]
+	if gotDrag.X != 120 || gotDrag.Y != 90 || gotDrag.EndX != 160 || gotDrag.EndY != 130 {
+		t.Fatalf("mapped drag coords = %+v, want (120,90)->(160,130)", gotDrag)
+	}
+
+	// 13. ui_inspect works with default and explicit interactive_only.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "ui_inspect",
+		Arguments: map[string]any{"query": "Save"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("ui_inspect failed: err=%v res=%+v", err, res)
+	}
+
+	// 14. BUG-L13: Registry.Close removes tracked temp screenshots on shutdown.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "screen_capture",
+		Arguments: map[string]any{"save_temp": true},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("screen_capture(save_temp) failed: err=%v res=%+v", err, res)
+	}
+	var savedMeta map[string]any
+	if err := json.Unmarshal([]byte(res.Content[1].(*mcp.TextContent).Text), &savedMeta); err != nil {
+		t.Fatal(err)
+	}
+	tempPath, _ := savedMeta["screenshot_path"].(string)
+	if tempPath == "" {
+		t.Fatalf("missing screenshot_path in %+v", savedMeta)
+	}
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("expected temp screenshot %q to exist before Close: %v", tempPath, err)
+	}
+	reg.Close()
+	if _, err := os.Stat(tempPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temp screenshot %q to be deleted on Registry.Close(), stat err=%v", tempPath, err)
+	}
+}
+
+func TestSweepStaleTempScreenshots(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "gemini-pc-screen-stale.jpg")
+	fresh := filepath.Join(dir, "gemini-pc-screen-fresh.jpg")
+	other := filepath.Join(dir, "unrelated-photo.jpg")
+
+	for _, p := range []string{stale, fresh, other} {
+		if err := os.WriteFile(p, []byte("jpg"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-45 * time.Minute)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(other, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepStaleTempScreenshots(dir, 30*time.Minute)
+
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale screenshot to be swept, stat err=%v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("expected fresh screenshot to remain, stat err=%v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("expected unrelated file to remain, stat err=%v", err)
+	}
+}
+
+func TestCaptureStateWaitForUIElementAndLimitedBytesBuffer(t *testing.T) {
+	var cs captureState
+	if cs.hasLast() {
+		t.Fatal("expected empty captureState.hasLast() == false")
+	}
+	if _, _, err := cs.mapScreenshotCoord(10, 20); err == nil || !strings.Contains(err.Error(), "coord_space=desktop") {
+		t.Fatalf("expected desktop guidance error, got %v", err)
+	}
+	cs.set(&platform.ScreenCaptureResult{OriginX: 50, OriginY: -10, ScaleX: 1.5, ScaleY: 2.0})
+	if !cs.hasLast() {
+		t.Fatal("expected captureState.hasLast() == true after set")
+	}
+	x, y, err := cs.mapScreenshotCoord(10, 20)
+	if err != nil || x != 65 || y != 30 {
+		t.Fatalf("mapScreenshotCoord = (%d,%d,%v), want (65,30,nil)", x, y, err)
+	}
+
+	// limitedBytesBuffer caps stored bytes while reporting full write lengths.
+	lb := &limitedBytesBuffer{limit: 5}
+	n1, err := lb.Write([]byte("abc"))
+	if err != nil || n1 != 3 {
+		t.Fatalf("write 1: (%d, %v)", n1, err)
+	}
+	n2, err := lb.Write([]byte("defgh"))
+	if err != nil || n2 != 5 {
+		t.Fatalf("write 2: (%d, %v)", n2, err)
+	}
+	n3, err := lb.Write([]byte("ijk"))
+	if err != nil || n3 != 3 || lb.buf.String() != "abcde" {
+		t.Fatalf("write 3: (%d, %v, %q)", n3, err, lb.buf.String())
+	}
+
+	// waitForUIElement succeeds when element appears on second poll.
+	plat := &fullGUITestPlatform{
+		onInspect: func(call int) ([]platform.UIElement, error) {
+			if call < 3 {
+				return nil, nil
+			}
+			return []platform.UIElement{{Name: "Ready", ControlType: "Button", CenterX: 5, CenterY: 5, Enabled: true}}, nil
+		},
+	}
+	if err := waitForUIElement(context.Background(), plat, batchStep{Name: "Ready"}, 2000); err != nil {
+		t.Fatalf("waitForUIElement expected success on retry, got %v", err)
+	}
+
+	// waitForUIElement times out when element never appears.
+	neverPlat := &fullGUITestPlatform{}
+	if err := waitForUIElement(context.Background(), neverPlat, batchStep{Name: "Missing"}, 80); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected waitForUIElement timeout, got %v", err)
+	}
+
+	// waitForUIElement honors context cancellation.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitForUIElement(cCtx, neverPlat, batchStep{Name: "Missing"}, 2000); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

@@ -92,6 +92,7 @@ type AuthConfig struct {
 	AllowDCR           bool   `yaml:"allow_dcr"`
 	StaticClientID     string `yaml:"static_client_id"`
 	StaticClientSecret string `yaml:"static_client_secret"`
+	DataDir            string `yaml:"data_dir"`
 }
 
 // PolicyConfig configures safety guardrails, limits, and auditing.
@@ -132,6 +133,7 @@ func DefaultConfigPath() (string, error) {
 // DefaultConfig returns sensible production defaults with full control enabled.
 func DefaultConfig() *Config {
 	t := true
+	f := false
 	return &Config{
 		Server: ServerConfig{
 			Host: "127.0.0.1",
@@ -155,6 +157,7 @@ func DefaultConfig() *Config {
 			OverlayEnabled:  &t,
 			OverlayMode:     "gui",
 			SmoothMouse:     &t,
+			TrayEnabled:     &f,
 			BorderColor:     "#1D6BF3",
 			BorderThickness: 10,
 			IdleHideSec:     7,
@@ -162,10 +165,28 @@ func DefaultConfig() *Config {
 	}
 }
 
+// ResolveDataDir returns the configured auth.data_dir when set, or the default platform DataDir.
+func (c *Config) ResolveDataDir() (string, error) {
+	if c != nil {
+		if custom := strings.TrimSpace(c.Auth.DataDir); custom != "" {
+			return filepath.Clean(custom), nil
+		}
+	}
+	return DataDir()
+}
+
 // Load reads configuration from path (if it exists), applies defaults and env overrides, and validates it.
 // When path is explicitly specified and does not exist, Load returns an error instead of falling back to defaults.
 func Load(path string) (*Config, error) {
+	cfg, _, err := LoadWithSource(path)
+	return cfg, err
+}
+
+// LoadWithSource reads configuration like Load and also returns the file path that was loaded
+// (or empty string when built-in defaults were used).
+func LoadWithSource(path string) (*Config, string, error) {
 	cfg := DefaultConfig()
+	loadedFrom := ""
 
 	explicitPath := strings.TrimSpace(path) != ""
 	if !explicitPath {
@@ -181,25 +202,113 @@ func Load(path string) (*Config, error) {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			if explicitPath || !errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("read config %q: %w", path, err)
+				return nil, "", fmt.Errorf("read config %q: %w", path, err)
 			}
-		} else if len(bytes.TrimSpace(data)) > 0 {
-			dec := yaml.NewDecoder(bytes.NewReader(data))
-			dec.KnownFields(true)
-			if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
-				return nil, fmt.Errorf("parse config %q: %w", path, err)
+		} else {
+			loadedFrom = path
+			if len(bytes.TrimSpace(data)) > 0 {
+				dec := yaml.NewDecoder(bytes.NewReader(data))
+				dec.KnownFields(true)
+				if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+					return nil, "", fmt.Errorf("parse config %q: %w", path, err)
+				}
 			}
 		}
 	}
 
 	if err := cfg.applyEnvOverrides(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return cfg, nil
+	return cfg, loadedFrom, nil
+}
+
+// DefaultYAML returns a clean, commented default config.yaml template matching DefaultConfig.
+func DefaultYAML() string {
+	return `# gemini-pc-mcp configuration
+# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml on Windows
+# or ~/.config/gemini-pc-mcp/config.yaml on Linux (or pass --config path/to/config.yaml)
+
+server:
+  # Local bind address. Always keep on loopback (127.0.0.1) and expose via an HTTPS tunnel.
+  host: "127.0.0.1"
+  port: 8765
+  # Optional fixed public HTTPS URL (e.g., from a permanent Cloudflare Tunnel or reverse proxy).
+  # Leave empty when using --tunnel tailscale, --tunnel ngrok, or --tunnel cloudflared (auto-detected).
+  public_url: ""
+
+tunnel:
+  # Auto-launch tunnel provider: "none", "ngrok", "cloudflared", or "tailscale"
+  provider: "none"
+  # Optional fixed ngrok domain (e.g., "my-pc.ngrok-free.app") if you have one claimed.
+  ngrok_domain: ""
+
+auth:
+  # Optional persistent passphrase required on the OAuth consent page.
+  # If empty, a fresh random 6-digit Pairing PIN is generated on every start.
+  passphrase: ""
+  # Access token lifetime (short-lived, automatically refreshed via rotating refresh tokens)
+  access_token_ttl: "15m"
+  # Refresh token lifetime
+  refresh_token_ttl: "720h"
+  # Allow RFC 7591 Dynamic Client Registration (required for Gemini web/mobile Connected Apps)
+  allow_dcr: true
+  # Optional static OAuth client credentials (if using Gemini's Advanced OAuth fields)
+  static_client_id: ""
+  static_client_secret: ""
+  # Optional custom state directory for oauth_state.dat and default audit.jsonl (or GEMINI_PC_MCP_DATA_DIR)
+  data_dir: ""
+
+policy:
+  # Permission profile: "full" | "balanced" | "readonly"
+  # "full" grants complete terminal, filesystem, GUI, window, and system control.
+  profile: "full"
+  # Maximum tool calls per minute (0 = unlimited)
+  rate_limit_per_min: 120
+  # Default shell command timeout in seconds
+  default_shell_timeout_sec: 60
+  # Maximum shell output bytes returned inline before truncating and spilling to a temp file
+  max_output_bytes: 32768
+  # Optional list of disabled tool names
+  disabled_tools: []
+  # Optional path restrictions (empty = unrestricted in "full" profile)
+  allowed_paths: []
+  denied_paths: []
+  # Audit log path (empty = default audit.jsonl inside data directory)
+  audit_log_path: ""
+
+ui:
+  # Show a glowing click-through screen border while an MCP client controls your PC
+  overlay_enabled: true
+  # When to show the overlay: "gui" (only during screen/mouse/keyboard/UI tools, default) or "all" (every tool call)
+  overlay_mode: "gui"
+  # Hide the glowing inset border and status bar from screenshots and screen recordings (default false)
+  hide_overlay_in_capture: false
+  # Smoothly animate mouse movement instead of teleporting the cursor
+  smooth_mouse: true
+  # Show a Windows system tray icon in the taskbar (or pass --tray)
+  tray_enabled: false
+  # Hex color for the glowing inset border (default cobalt blue)
+  border_color: "#1D6BF3"
+  # Glow edge thickness setting (effective range 7 to 14; clamped internally to 28 to 56 px)
+  border_thickness: 10
+  # Seconds of inactivity before automatically hiding the overlay
+  idle_hide_sec: 7
+`
+}
+
+// SaveDefaultTemplate writes the commented default config.yaml template to path.
+func SaveDefaultTemplate(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(DefaultYAML()), 0o600); err != nil {
+		return fmt.Errorf("write config %q: %w", path, err)
+	}
+	return nil
 }
 
 // Save writes cfg as YAML to path, creating parent directories if needed.
@@ -240,6 +349,9 @@ func (c *Config) applyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PROFILE")); v != "" {
 		c.Policy.Profile = v
 	}
+	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_DATA_DIR")); v != "" {
+		c.Auth.DataDir = v
+	}
 	return nil
 }
 
@@ -263,6 +375,7 @@ func (c *Config) applyDefaults() {
 	if c.Auth.RefreshTokenTTL == "" {
 		c.Auth.RefreshTokenTTL = "720h"
 	}
+	c.Auth.DataDir = strings.TrimSpace(c.Auth.DataDir)
 	if c.Policy.Profile == "" {
 		c.Policy.Profile = ProfileFull
 	}
@@ -274,7 +387,7 @@ func (c *Config) applyDefaults() {
 		c.Policy.MaxOutputBytes = 32768
 	}
 	if c.Policy.AuditLogPath == "" {
-		if dir, err := DataDir(); err == nil {
+		if dir, err := c.ResolveDataDir(); err == nil {
 			c.Policy.AuditLogPath = filepath.Join(dir, "audit.jsonl")
 		}
 	}
@@ -295,7 +408,8 @@ func (c *Config) applyDefaults() {
 
 var ngrokDomainRx = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
-func isLoopbackHost(raw string) bool {
+// IsLoopbackHost reports whether raw is a loopback hostname or IP address.
+func IsLoopbackHost(raw string) bool {
 	h := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "[]"))
 	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
 		return true
@@ -306,9 +420,25 @@ func isLoopbackHost(raw string) bool {
 	return false
 }
 
+func validateDataDir(raw string) error {
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return fmt.Errorf("invalid auth.data_dir %q: contains control characters", raw)
+	}
+	if strings.HasPrefix(raw, `\\.\`) || strings.HasPrefix(raw, "//./") {
+		return fmt.Errorf("invalid auth.data_dir %q: device paths are not allowed", raw)
+	}
+	if _, err := filepath.Abs(raw); err != nil {
+		return fmt.Errorf("invalid auth.data_dir %q: %w", raw, err)
+	}
+	if info, err := os.Stat(raw); err == nil && !info.IsDir() {
+		return fmt.Errorf("invalid auth.data_dir %q: path exists and is not a directory", raw)
+	}
+	return nil
+}
+
 // Validate checks configuration values for safety and correctness.
 func (c *Config) Validate() error {
-	if !isLoopbackHost(c.Server.Host) {
+	if !IsLoopbackHost(c.Server.Host) {
 		return fmt.Errorf("invalid server.host %q: must be a loopback address (127.0.0.1, localhost, or ::1)", c.Server.Host)
 	}
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
@@ -340,6 +470,11 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.RefreshTokenDuration(); err != nil {
 		return fmt.Errorf("invalid auth.refresh_token_ttl: %w", err)
+	}
+	if c.Auth.DataDir != "" {
+		if err := validateDataDir(c.Auth.DataDir); err != nil {
+			return err
+		}
 	}
 	if c.Policy.RateLimitPerMin < 0 {
 		return fmt.Errorf("invalid policy.rate_limit_per_min %d: must be >= 0", c.Policy.RateLimitPerMin)

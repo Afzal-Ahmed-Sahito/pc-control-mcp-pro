@@ -153,6 +153,7 @@ func (b *windowsBackend) ListWindows(_ context.Context, filter string) ([]Window
 		filterLower: strings.ToLower(strings.TrimSpace(filter)),
 		hasDwm:      procDwmGetWindowAttribute.Find() == nil,
 		pidNames:    make(map[uint32]string, 32),
+		list:        make([]WindowInfo, 0),
 	}
 
 	id := enumWinSeq.Add(1)
@@ -204,7 +205,7 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 		procSetWindowPos.Call(hwnd, hwndTop, uintptr(int32(req.X)), uintptr(int32(req.Y)), uintptr(int32(req.Width)), uintptr(int32(req.Height)), swpShowWindow)
 		forceFocusWindow(hwnd)
 	default:
-		return nil, fmt.Errorf("unsupported window action %q", req.Action)
+		return nil, fmt.Errorf("unsupported window action %q (use focus, minimize, maximize, restore, close, or move_resize)", req.Action)
 	}
 
 	// Return updated snapshot if window still exists.

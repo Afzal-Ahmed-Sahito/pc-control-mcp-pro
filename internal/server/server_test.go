@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +154,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	// Test interactive shell session lifecycle.
 	startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_start",
-		Arguments: map[string]any{"shell": "cmd"},
+		Arguments: map[string]any{"shell": testInteractiveShell()},
 	})
 	if err != nil || startRes.IsError {
 		t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)
@@ -301,42 +304,43 @@ func TestBatchToolAndCompactList(t *testing.T) {
 	}
 
 	tmpFile := filepath.Join(t.TempDir(), "batch.txt")
+	// Valid batch executes sequentially and returns per-call results.
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "batch",
 		Arguments: map[string]any{
 			"calls": []map[string]any{
 				{"tool": "fs_write", "args": map[string]any{"path": tmpFile, "content": "batched-content"}},
 				{"tool": "fs_read", "args": map[string]any{"path": tmpFile}},
-				{"tool": "does_not_exist", "args": map[string]any{}},
 			},
 		},
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("batch failed: err=%v res=%+v", err, res)
 	}
-	var out struct {
-		Results []struct {
-			Tool   string          `json:"tool"`
-			OK     bool            `json:"ok"`
-			Output json.RawMessage `json:"output"`
-			Error  string          `json:"error"`
-		} `json:"results"`
-	}
-	raw, _ := json.Marshal(res.StructuredContent)
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("decode batch output: %v (%s)", err, string(raw))
-	}
-	if len(out.Results) != 3 {
-		t.Fatalf("expected 3 batch results, got %d", len(out.Results))
-	}
-	if !out.Results[0].OK || !out.Results[1].OK || out.Results[2].OK {
-		t.Fatalf("unexpected batch ok flags: %s", string(raw))
+	out := decodeBatchResults(t, res)
+	if len(out.Results) != 2 || !out.Results[0].OK || !out.Results[1].OK {
+		t.Fatalf("unexpected batch results: %+v", out.Results)
 	}
 	if !strings.Contains(string(out.Results[1].Output), "batched-content") {
 		t.Fatalf("expected fs_read output in batch result, got %s", string(out.Results[1].Output))
 	}
-	if !strings.Contains(out.Results[2].Error, "unknown or unavailable tool") {
-		t.Fatalf("expected unknown tool error, got %q", out.Results[2].Error)
+
+	// Trailing unknown tool is rejected during pre-validation before any earlier call runs.
+	unwrittenFile := filepath.Join(t.TempDir(), "should-not-exist.txt")
+	unkRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "batch",
+		Arguments: map[string]any{
+			"calls": []map[string]any{
+				{"tool": "fs_write", "args": map[string]any{"path": unwrittenFile, "content": "should-not-write"}},
+				{"tool": "does_not_exist", "args": map[string]any{}},
+			},
+		},
+	})
+	if err == nil && (unkRes == nil || !unkRes.IsError || !strings.Contains(callResultText(unkRes), "unknown or unavailable tool")) {
+		t.Fatalf("expected pre-validation error for unknown tool, got err=%v res=%+v", err, unkRes)
+	}
+	if _, statErr := os.Stat(unwrittenFile); !os.IsNotExist(statErr) {
+		t.Fatalf("batch executed earlier fs_write before rejecting unknown trailing tool")
 	}
 
 	nested, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -355,7 +359,24 @@ func TestBatchToolAndCompactList(t *testing.T) {
 		t.Fatalf("expected nesting batch_read inside batch to fail")
 	}
 
-	// batch_read runs read-only tools without write permissions and rejects write/exec tools.
+	// batch_read runs read-only tools without write permissions.
+	readOnlyOK, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "batch_read",
+		Arguments: map[string]any{
+			"calls": []map[string]any{
+				{"tool": "fs_read", "args": map[string]any{"path": tmpFile}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("batch_read call: %v", err)
+	}
+	readOnlyOut := decodeBatchResults(t, readOnlyOK)
+	if len(readOnlyOut.Results) != 1 || !readOnlyOut.Results[0].OK || !strings.Contains(string(readOnlyOut.Results[0].Output), "batched-content") {
+		t.Fatalf("expected fs_read to succeed in batch_read, got %+v", readOnlyOut.Results)
+	}
+
+	// batch_read pre-validation rejects write/exec tools before running any call.
 	readBatchRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "batch_read",
 		Arguments: map[string]any{
@@ -365,18 +386,8 @@ func TestBatchToolAndCompactList(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("batch_read call: %v", err)
-	}
-	readBatchOut := decodeBatchResults(t, readBatchRes)
-	if len(readBatchOut.Results) != 2 {
-		t.Fatalf("expected 2 batch_read results, got %d", len(readBatchOut.Results))
-	}
-	if !readBatchOut.Results[0].OK || !strings.Contains(string(readBatchOut.Results[0].Output), "batched-content") {
-		t.Fatalf("expected fs_read to succeed in batch_read, got %+v", readBatchOut.Results[0])
-	}
-	if readBatchOut.Results[1].OK || !strings.Contains(readBatchOut.Results[1].Error, "not read-only") {
-		t.Fatalf("expected fs_write to be rejected in batch_read, got %+v", readBatchOut.Results[1])
+	if err == nil && (readBatchRes == nil || !readBatchRes.IsError || !strings.Contains(callResultText(readBatchRes), "not read-only")) {
+		t.Fatalf("expected batch_read to reject fs_write during pre-validation, got err=%v res=%+v", err, readBatchRes)
 	}
 	gotAfterReadBatch, err := os.ReadFile(tmpFile)
 	if err != nil {
@@ -440,6 +451,19 @@ type batchResultView struct {
 	} `json:"results"`
 }
 
+func callResultText(res *mcp.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func decodeBatchResults(t *testing.T, res *mcp.CallToolResult) batchResultView {
 	t.Helper()
 	if res == nil || res.IsError {
@@ -486,6 +510,22 @@ func TestBatchReadOnlyProfile(t *testing.T) {
 	if err := os.WriteFile(tmpFile, []byte("readonly-content"), 0o644); err != nil {
 		t.Fatalf("write temp file: %v", err)
 	}
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "batch_read",
+		Arguments: map[string]any{
+			"calls": []map[string]any{
+				{"tool": "fs_read", "args": map[string]any{"path": tmpFile}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("batch readonly ok call: %v", err)
+	}
+	okOut := decodeBatchResults(t, okRes)
+	if len(okOut.Results) != 1 || !okOut.Results[0].OK || !strings.Contains(string(okOut.Results[0].Output), "readonly-content") {
+		t.Fatalf("expected fs_read to succeed in readonly batch, got %+v", okOut.Results)
+	}
+
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "batch_read",
 		Arguments: map[string]any{
@@ -495,18 +535,8 @@ func TestBatchReadOnlyProfile(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("batch readonly call: %v", err)
-	}
-	out := decodeBatchResults(t, res)
-	if len(out.Results) != 2 {
-		t.Fatalf("expected 2 results, got %d", len(out.Results))
-	}
-	if !out.Results[0].OK || !strings.Contains(string(out.Results[0].Output), "readonly-content") {
-		t.Fatalf("expected fs_read to succeed in readonly batch, got %+v", out.Results[0])
-	}
-	if out.Results[1].OK || !strings.Contains(out.Results[1].Error, "unknown or unavailable tool") {
-		t.Fatalf("expected fs_write to be rejected in readonly batch, got %+v", out.Results[1])
+	if err == nil && (res == nil || !res.IsError || !strings.Contains(callResultText(res), "unknown or unavailable tool")) {
+		t.Fatalf("expected fs_write to be rejected in readonly batch pre-validation, got err=%v res=%+v", err, res)
 	}
 	got, err := os.ReadFile(tmpFile)
 	if err != nil {
@@ -530,12 +560,8 @@ func TestBatchDisabledToolRejected(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("batch call: %v", err)
-	}
-	out := decodeBatchResults(t, res)
-	if len(out.Results) != 1 || out.Results[0].OK || !strings.Contains(out.Results[0].Error, "unknown or unavailable tool") {
-		t.Fatalf("expected disabled tool to be rejected via batch, got %+v", out.Results)
+	if err == nil && (res == nil || !res.IsError || !strings.Contains(callResultText(res), "unknown or unavailable tool")) {
+		t.Fatalf("expected disabled tool to be rejected via batch pre-validation, got err=%v res=%+v", err, res)
 	}
 }
 
@@ -547,7 +573,7 @@ func TestBatchValidationStopOnErrorAndImages(t *testing.T) {
 		t.Fatalf("write temp file: %v", err)
 	}
 
-	// Required-field schema validation applies to batch subcalls.
+	// Required-field schema validation applies to batch subcalls during pre-validation.
 	badArgs, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "batch",
 		Arguments: map[string]any{
@@ -556,12 +582,8 @@ func TestBatchValidationStopOnErrorAndImages(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("batch bad args call: %v", err)
-	}
-	badOut := decodeBatchResults(t, badArgs)
-	if len(badOut.Results) != 1 || badOut.Results[0].OK || !strings.Contains(badOut.Results[0].Error, "validating arguments for clipboard_set") {
-		t.Fatalf("expected schema validation failure for clipboard_set {}, got %+v", badOut.Results)
+	if err == nil && (badArgs == nil || !badArgs.IsError || !strings.Contains(callResultText(badArgs), "validating arguments for clipboard_set")) {
+		t.Fatalf("expected schema validation failure for clipboard_set {}, got err=%v res=%+v", err, badArgs)
 	}
 
 	// stop_on_error halts after the first failure.
@@ -636,6 +658,13 @@ func TestBatchValidationStopOnErrorAndImages(t *testing.T) {
 	}
 }
 
+func testInteractiveShell() string {
+	if runtime.GOOS == "windows" {
+		return "cmd"
+	}
+	return "sh"
+}
+
 func TestShellSessionEarlyReturn(t *testing.T) {
 	ctx := context.Background()
 	session := newTestSession(t, nil)
@@ -644,7 +673,7 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 		t.Helper()
 		startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "shell_session_start",
-			Arguments: map[string]any{"shell": "cmd"},
+			Arguments: map[string]any{"shell": testInteractiveShell()},
 		})
 		if err != nil || startRes.IsError {
 			t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)
@@ -936,4 +965,420 @@ func TestLocalAdminCSRFAndOAuthHostValidation(t *testing.T) {
 	if ipv6W.Code != http.StatusOK {
 		t.Fatalf("IPv6 loopback /healthz = %d, want 200", ipv6W.Code)
 	}
+}
+
+func TestLoopbackHostAllowlistVariants(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHTTPHandler(mcpSrv, authSrv, pol)
+
+	// BUG-M8: 127.x.y.z and expanded IPv6 loopback must be accepted across all endpoints.
+	allowedCases := []struct {
+		host       string
+		remoteAddr string
+	}{
+		{"127.0.0.1:8765", "127.0.0.1:54321"},
+		{"127.0.0.2:8765", "127.0.0.2:54321"},
+		{"127.255.255.254:8765", "127.0.0.1:54321"},
+		{"localhost:8765", "127.0.0.1:54321"},
+		{"[::1]:8765", "[::1]:54321"},
+		{"[0:0:0:0:0:0:0:1]:8765", "[::1]:54321"},
+		{"[0:0:0:0:0:0:0:1]", "[::1]:54321"},
+	}
+	for _, tc := range allowedCases {
+		for _, path := range []string{"/healthz", "/ui", "/.well-known/oauth-authorization-server"} {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765"+path, nil)
+			req.Host = tc.host
+			req.RemoteAddr = tc.remoteAddr
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Errorf("host=%q path=%s: status=%d, want 200", tc.host, path, w.Code)
+			}
+		}
+		statusReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/status", nil)
+		statusReq.Host = tc.host
+		statusReq.RemoteAddr = tc.remoteAddr
+		statusReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+		sw := httptest.NewRecorder()
+		h.ServeHTTP(sw, statusReq)
+		if sw.Code != http.StatusOK {
+			t.Errorf("host=%q path=/api/status: status=%d, want 200", tc.host, sw.Code)
+		}
+	}
+
+	// Non-loopback hosts must still be rejected with 403.
+	for _, badHost := range []string{"192.168.1.5:8765", "10.0.0.1:8765", "evil.example:8765"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/healthz", nil)
+		req.Host = badHost
+		req.RemoteAddr = "127.0.0.1:54321"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("badHost=%q /healthz: status=%d, want 403", badHost, w.Code)
+		}
+	}
+}
+
+func TestPauseEndpointCancelsInFlightToolCalls(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	cancelCtrl := tools.NewCancelController(3500 * time.Millisecond)
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Cancel:    cancelCtrl,
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var transitions []bool
+	h := NewHTTPHandler(mcpSrv, authSrv, pol, HTTPHandlerOptions{
+		OnPause: func(paused bool) {
+			transitions = append(transitions, paused)
+			if paused {
+				cancelCtrl.CancelActive()
+			}
+		},
+	})
+
+	// Simulate an in-flight tool call registered on cancelCtrl.
+	callCtx, done, err := cancelCtrl.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer done()
+
+	// POST /api/pause {"paused": true} must cancel the active tool call immediately.
+	pauseReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/pause", strings.NewReader(`{"paused":true}`))
+	pauseReq.RemoteAddr = "127.0.0.1:54321"
+	pauseReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	pw := httptest.NewRecorder()
+	h.ServeHTTP(pw, pauseReq)
+	if pw.Code != http.StatusOK || !pol.Paused() {
+		t.Fatalf("POST /api/pause true = %d (paused=%v)", pw.Code, pol.Paused())
+	}
+	select {
+	case <-callCtx.Done():
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("in-flight tool context was not cancelled on global pause")
+	}
+
+	// Resuming clears pause and does NOT leave an Esc cooldown blocking new calls.
+	resumeReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/pause", strings.NewReader(`{"paused":false}`))
+	resumeReq.RemoteAddr = "127.0.0.1:54321"
+	resumeReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	rw := httptest.NewRecorder()
+	h.ServeHTTP(rw, resumeReq)
+	if rw.Code != http.StatusOK || pol.Paused() {
+		t.Fatalf("POST /api/pause false = %d (paused=%v)", rw.Code, pol.Paused())
+	}
+	_, done2, err := cancelCtrl.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("expected new call after resume to succeed without Esc cooldown, got %v", err)
+	}
+	done2()
+	if len(transitions) != 2 || !transitions[0] || transitions[1] {
+		t.Fatalf("unexpected pause transitions: %v", transitions)
+	}
+}
+
+func TestAPIRevokePerClientAndDashboardUX(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	_ = store.PutClient(&auth.Client{ClientID: "c1", ClientName: "Client One", Source: "dcr", CreatedAt: now})
+	_ = store.PutClient(&auth.Client{ClientID: "c2", ClientName: "Client Two", Source: "dcr", CreatedAt: now})
+
+	h := NewHTTPHandler(mcpSrv, authSrv, pol)
+
+	// Per-client revoke removes only c1.
+	postRevoke := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/revoke", strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Requested-With", "gemini-pc-mcp")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	w1 := postRevoke(`{"client_id":"c1"}`)
+	if w1.Code != http.StatusOK || !strings.Contains(w1.Body.String(), `"client_id":"c1"`) {
+		t.Fatalf("per-client revoke c1 = %d (%s)", w1.Code, w1.Body.String())
+	}
+	if _, ok := store.GetClient("c1"); ok {
+		t.Fatal("c1 should have been revoked")
+	}
+	if _, ok := store.GetClient("c2"); !ok {
+		t.Fatal("c2 should remain after revoking c1")
+	}
+
+	// Unknown client_id returns 404; invalid JSON returns 400.
+	if w := postRevoke(`{"client_id":"missing"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown client revoke = %d, want 404", w.Code)
+	}
+	if w := postRevoke(`{not-json`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid json revoke = %d, want 400", w.Code)
+	}
+
+	// Empty body preserves revoke-all behavior.
+	if w := postRevoke(""); w.Code != http.StatusOK {
+		t.Fatalf("empty body revoke all = %d, want 200", w.Code)
+	}
+	if _, ok := store.GetClient("c2"); ok {
+		t.Fatal("c2 should have been revoked by empty-body revoke all")
+	}
+
+	// Verify /ui HTML contains DOC-10 & IMP-9 UX improvements.
+	uiReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/ui", nil)
+	uiReq.RemoteAddr = "127.0.0.1:54321"
+	uiW := httptest.NewRecorder()
+	h.ServeHTTP(uiW, uiReq)
+	html := uiW.Body.String()
+	for _, needle := range []string{
+		`id="ver"`,
+		`id="clientsBody"`,
+		`id="feedback"`,
+		`setOffline`,
+		`#clientsBody button`,
+		`PLACEHOLDERS`,
+		`lastAuditSig`,
+		`revokeClient`,
+	} {
+		if !strings.Contains(html, needle) {
+			t.Errorf("/ui dashboard HTML missing %q", needle)
+		}
+	}
+}
+
+func TestResolveVersionStatusRecorderAndRunStdio(t *testing.T) {
+	// DOC-9: resolveVersion resolves tagged module version only for -dev builds.
+	if got := resolveVersion("0.4.1-dev", &debug.BuildInfo{Main: debug.Module{Version: "v0.4.1"}}, true); got != "0.4.1" {
+		t.Fatalf("resolveVersion tagged = %q, want 0.4.1", got)
+	}
+	if got := resolveVersion("0.4.1-dev", &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, true); got != "0.4.1-dev" {
+		t.Fatalf("resolveVersion devel = %q, want 0.4.1-dev", got)
+	}
+	if got := resolveVersion("0.4.1", &debug.BuildInfo{Main: debug.Module{Version: "v9.9.9"}}, true); got != "0.4.1" {
+		t.Fatalf("resolveVersion ldflags override = %q, want 0.4.1", got)
+	}
+
+	// IMP-10: statusRecorder WriteHeader (first wins), Flush, Unwrap.
+	baseRec := httptest.NewRecorder()
+	sr := &statusRecorder{ResponseWriter: baseRec, status: http.StatusOK}
+	sr.WriteHeader(http.StatusCreated)
+	sr.WriteHeader(http.StatusInternalServerError)
+	sr.Flush()
+	if sr.status != http.StatusCreated {
+		t.Fatalf("statusRecorder.status = %d, want 201", sr.status)
+	}
+	if sr.Unwrap() != baseRec {
+		t.Fatal("statusRecorder.Unwrap() did not return underlying ResponseWriter")
+	}
+
+	// IMP-10: RunStdio exits cleanly when context is already cancelled.
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "stdio",
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = RunStdio(ctx, mcpSrv)
+}
+
+func TestHTTPDisconnectCancelsInFlightToolWithoutCooldown(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	cancelCtrl := tools.NewCancelController(3500 * time.Millisecond)
+	reg := tools.NewRegistry()
+	defer reg.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Cancel:    cancelCtrl,
+		Registry:  reg,
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(NewHTTPHandler(mcpSrv, authSrv, pol))
+	defer ts.Close()
+	authSrv.SetPublicURL(ts.URL)
+
+	rawToken := "uat2-disconnect-test-token"
+	sum := sha256.Sum256([]byte(rawToken))
+	now := time.Now().UTC()
+	if err := store.PutClient(&auth.Client{
+		ClientID:                "uat2-client",
+		ClientName:              "Disconnect Test",
+		RedirectURIs:            []string{"https://client.example/cb"},
+		TokenEndpointAuthMethod: "none",
+		CreatedAt:               now,
+		Source:                  "dcr",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutTokens(&auth.TokenRecord{
+		TokenHash:  hex.EncodeToString(sum[:]),
+		ClientID:   "uat2-client",
+		ClientName: "Disconnect Test",
+		Scopes:     []string{auth.DefaultScope},
+		Resource:   ts.URL + "/mcp",
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(time.Hour),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	sleepCmd := "ping -n 20 127.0.0.1 >nul"
+	if runtime.GOOS != "windows" {
+		sleepCmd = "sleep 20"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "shell_exec",
+			"arguments": map[string]any{
+				"shell":       testInteractiveShell(),
+				"command":     sleepCmd,
+				"timeout_sec": 30,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	// Explicitly test MCP 2025-03-26 where go-sdk@v1.9.1 detaches req.Context().
+	req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := ts.Client().Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		reqDone <- err
+	}()
+
+	// Wait until shell_exec is actively executing inside the server.
+	activeDeadline := time.Now().Add(5 * time.Second)
+	for !cancelCtrl.HasActive() {
+		if time.Now().After(activeDeadline) {
+			reqCancel()
+			t.Fatal("timed out waiting for in-flight shell_exec to start")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Abort the HTTP client request mid-flight.
+	disconnectAt := time.Now()
+	reqCancel()
+	<-reqDone
+
+	// The in-flight tool call must cancel promptly (far below the 20s sleep / 30s timeout).
+	cancelDeadline := time.Now().Add(3 * time.Second)
+	for cancelCtrl.HasActive() {
+		if time.Now().After(cancelDeadline) {
+			t.Fatal("in-flight shell_exec was not cancelled after HTTP client disconnect")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if elapsed := time.Since(disconnectAt); elapsed > 3*time.Second {
+		t.Fatalf("cancellation took too long after HTTP disconnect: %v", elapsed)
+	}
+
+	// HTTP disconnect must NOT trigger the Esc cooldown window.
+	_, done, err := cancelCtrl.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("HTTP disconnect unexpectedly triggered Esc cooldown: %v", err)
+	}
+	done()
 }

@@ -3,7 +3,10 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -215,4 +218,167 @@ func TestProcTunnelReadsPipesBeforeWait(t *testing.T) {
 	if !gotOut || !gotErr {
 		t.Fatalf("missing pipe output before waitDone: gotOut=%v gotErr=%v", gotOut, gotErr)
 	}
+}
+
+func TestFindBinary(t *testing.T) {
+	if _, err := FindBinary("definitely-missing-tunnel-cli-xyz-9999"); err == nil {
+		t.Fatal("expected FindBinary to fail for missing binary")
+	}
+
+	// Should find a real binary on PATH.
+	knownBin := "sh"
+	if runtime.GOOS == "windows" {
+		knownBin = "cmd.exe"
+	}
+	if p, err := FindBinary(knownBin); err != nil || p == "" {
+		t.Fatalf("FindBinary(%q) = (%q, %v), want path", knownBin, p, err)
+	}
+
+	// On Windows, FindBinary("tailscale") falls back to %ProgramFiles%\Tailscale\tailscale.exe.
+	if runtime.GOOS == "windows" {
+		tmpPF := t.TempDir()
+		tsDir := filepath.Join(tmpPF, "Tailscale")
+		if err := os.MkdirAll(tsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeTS := filepath.Join(tsDir, "tailscale.exe")
+		if err := os.WriteFile(fakeTS, []byte("stub"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("ProgramFiles", tmpPF)
+		got, err := FindBinary("tailscale")
+		if err != nil {
+			t.Fatalf("FindBinary(tailscale) fallback: %v", err)
+		}
+		if !strings.EqualFold(got, fakeTS) {
+			t.Fatalf("FindBinary(tailscale) = %q, want %q", got, fakeTS)
+		}
+	}
+}
+
+func TestTunnelHelperProcess(t *testing.T) {
+	mode := os.Getenv("GO_WANT_TUNNEL_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "cloudflared-ok":
+		fmt.Fprintln(os.Stderr, "INF |  https://unit-test-123.trycloudflare.com  |")
+		fmt.Fprintln(os.Stderr, "INF Registered tunnel connection connIndex=0")
+		time.Sleep(10 * time.Second)
+	case "cloudflared-exit":
+		fmt.Fprintln(os.Stderr, "ERR failed to connect")
+		os.Exit(1)
+	case "tailscale-ok":
+		fmt.Fprintln(os.Stdout, "Available on the internet: https://demo-host.tail1234.ts.net/")
+		time.Sleep(10 * time.Second)
+	case "tailscale-activate":
+		fmt.Fprintln(os.Stderr, "Funnel is not enabled. Visit https://login.tailscale.com/f/funnel?node=abc")
+		os.Exit(1)
+	case "tailscale-exit":
+		os.Exit(1)
+	case "ngrok-ok":
+		fmt.Fprintln(os.Stdout, `{"lvl":"info","msg":"started tunnel","url":"https://unit-test.ngrok-free.app/"}`)
+		time.Sleep(10 * time.Second)
+	case "ngrok-err":
+		fmt.Fprintln(os.Stdout, `{"lvl":"eror","err":"invalid authtoken"}`)
+		os.Exit(1)
+	case "ngrok-exit":
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func withFakeTunnelProcess(t *testing.T, mode string) {
+	t.Helper()
+	origLook := lookPathBinary
+	origExec := execTunnelCmd
+	t.Cleanup(func() {
+		lookPathBinary = origLook
+		execTunnelCmd = origExec
+	})
+	lookPathBinary = func(name string) (string, error) {
+		return "/fake/" + name, nil
+	}
+	execTunnelCmd = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTunnelHelperProcess$")
+		cmd.Env = append(os.Environ(), "GO_WANT_TUNNEL_HELPER="+mode)
+		return cmd
+	}
+}
+
+func TestStartProvidersViaHelperSubprocess(t *testing.T) {
+	t.Run("cloudflared_ok", func(t *testing.T) {
+		withFakeTunnelProcess(t, "cloudflared-ok")
+		tun, err := Start(context.Background(), Options{Provider: "cloudflared", LocalAddr: "127.0.0.1:8765"})
+		if err != nil {
+			t.Fatalf("Start(cloudflared): %v", err)
+		}
+		defer tun.Close()
+		if tun.Provider() != "cloudflared" || tun.PublicURL() != "https://unit-test-123.trycloudflare.com" {
+			t.Fatalf("got provider=%q url=%q", tun.Provider(), tun.PublicURL())
+		}
+	})
+
+	t.Run("cloudflared_early_exit", func(t *testing.T) {
+		withFakeTunnelProcess(t, "cloudflared-exit")
+		if _, err := Start(context.Background(), Options{Provider: "cloudflared", LocalAddr: "127.0.0.1:8765"}); err == nil {
+			t.Fatal("expected error when cloudflared exits early")
+		}
+	})
+
+	t.Run("tailscale_ok", func(t *testing.T) {
+		withFakeTunnelProcess(t, "tailscale-ok")
+		tun, err := Start(context.Background(), Options{Provider: "tailscale", LocalAddr: "127.0.0.1:8765"})
+		if err != nil {
+			t.Fatalf("Start(tailscale): %v", err)
+		}
+		defer tun.Close()
+		if tun.Provider() != "tailscale" || tun.PublicURL() != "https://demo-host.tail1234.ts.net" {
+			t.Fatalf("got provider=%q url=%q", tun.Provider(), tun.PublicURL())
+		}
+	})
+
+	t.Run("tailscale_activation_url", func(t *testing.T) {
+		withFakeTunnelProcess(t, "tailscale-activate")
+		_, err := Start(context.Background(), Options{Provider: "tailscale", LocalAddr: "127.0.0.1:8765"})
+		if err == nil || !strings.Contains(err.Error(), "https://login.tailscale.com/f/funnel?node=abc") {
+			t.Fatalf("expected activation URL error, got %v", err)
+		}
+	})
+
+	t.Run("tailscale_early_exit", func(t *testing.T) {
+		withFakeTunnelProcess(t, "tailscale-exit")
+		if _, err := Start(context.Background(), Options{Provider: "tailscale", LocalAddr: "127.0.0.1:8765"}); err == nil {
+			t.Fatal("expected error when tailscale exits early")
+		}
+	})
+
+	t.Run("ngrok_ok", func(t *testing.T) {
+		withFakeTunnelProcess(t, "ngrok-ok")
+		tun, err := Start(context.Background(), Options{Provider: "ngrok", LocalAddr: "127.0.0.1:8765", NgrokDomain: "unit-test.ngrok-free.app"})
+		if err != nil {
+			t.Fatalf("Start(ngrok): %v", err)
+		}
+		defer tun.Close()
+		if tun.Provider() != "ngrok" || tun.PublicURL() != "https://unit-test.ngrok-free.app" {
+			t.Fatalf("got provider=%q url=%q", tun.Provider(), tun.PublicURL())
+		}
+	})
+
+	t.Run("ngrok_error_line", func(t *testing.T) {
+		withFakeTunnelProcess(t, "ngrok-err")
+		_, err := Start(context.Background(), Options{Provider: "ngrok", LocalAddr: "127.0.0.1:8765"})
+		if err == nil || !strings.Contains(err.Error(), "invalid authtoken") {
+			t.Fatalf("expected ngrok error message, got %v", err)
+		}
+	})
+
+	t.Run("ngrok_early_exit", func(t *testing.T) {
+		withFakeTunnelProcess(t, "ngrok-exit")
+		if _, err := Start(context.Background(), Options{Provider: "ngrok", LocalAddr: "127.0.0.1:8765"}); err == nil {
+			t.Fatal("expected error when ngrok exits early")
+		}
+	})
 }

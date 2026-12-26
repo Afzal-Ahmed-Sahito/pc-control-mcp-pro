@@ -1010,3 +1010,109 @@ func TestOAuthComplianceAndSecurityControls(t *testing.T) {
 		t.Fatalf("expected access_denied on deny, got %s", denyPost.Header().Get("Location"))
 	}
 }
+
+func TestAuthorizeHeadersInputAttrsExpiredNonceAndLockoutUI(t *testing.T) {
+	const base = "https://server.example"
+	const redirect = "https://client.example/callback"
+	store, _ := NewStore("")
+	s, err := NewServer(Options{
+		Config: config.DefaultConfig().Auth, PolicyProfile: config.ProfileFull, PublicURL: base, Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.PublicHost(); got != "server.example" {
+		t.Fatalf("PublicHost() = %q, want server.example", got)
+	}
+	s.SetPublicURL("https://UPPER.Example:8443/sub/")
+	if got := s.PublicHost(); got != "upper.example" {
+		t.Fatalf("PublicHost() after update = %q, want upper.example", got)
+	}
+	s.SetPublicURL(base)
+
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+
+	regBody, _ := json.Marshal(dcrRequest{RedirectURIs: []string{redirect}, TokenEndpointAuthMethod: "none"})
+	regW := serveOAuth(t, mux, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(regBody)), http.StatusCreated)
+	var client dcrResponse
+	_ = json.NewDecoder(regW.Body).Decode(&client)
+
+	const verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	authURL := "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {client.ClientID}, "redirect_uri": {redirect},
+		"code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])},
+	}.Encode()
+
+	// BUG-L11 + IMP-9: consent page headers and PIN input attributes.
+	w := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, authURL, nil), http.StatusOK)
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", w.Header().Get("Cache-Control"))
+	}
+	if w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", w.Header().Get("X-Content-Type-Options"))
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `inputmode="numeric"`) || !strings.Contains(body, `autocomplete="one-time-code"`) {
+		t.Fatalf("expected PIN input to have inputmode=numeric and autocomplete=one-time-code:\n%s", body)
+	}
+
+	// DOC-11: expired/invalid nonce error does not hardcode "Gemini" or use em dash.
+	expW := postOAuth(t, mux, "/oauth/authorize", url.Values{
+		"nonce": {"expired-nonce"}, "decision": {"approve"}, "pin": {"123456"},
+	}, http.StatusBadRequest)
+	expBody := expW.Body.String()
+	if strings.Contains(expBody, "Gemini") || strings.Contains(expBody, "\u2014") {
+		t.Fatalf("expired nonce error should not mention Gemini or em dash: %q", expBody)
+	}
+	if !strings.Contains(expBody, "your MCP client") {
+		t.Fatalf("expected 'your MCP client' in expired nonce error, got %q", expBody)
+	}
+
+	// Lockout page returns 429 with no-store, nosniff, and clear HTML lockout message.
+	s.mu.Lock()
+	s.pinLockedUntil = time.Now().Add(2 * time.Minute)
+	s.mu.Unlock()
+	lockW := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, authURL, nil), http.StatusTooManyRequests)
+	if lockW.Header().Get("Cache-Control") != "no-store" || lockW.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("lockout response missing security headers: %+v", lockW.Header())
+	}
+	if !strings.Contains(lockW.Body.String(), "Pairing temporarily locked") {
+		t.Fatalf("expected lockout HTML message, got %q", lockW.Body.String())
+	}
+}
+
+func TestPublicRefreshSingleWriteAndRollbackOnFailure(t *testing.T) {
+	h, form, initial, store := newRefreshFlow(t, "none")
+
+	saveCount := 0
+	failNext := true
+	store.saveHook = func() error {
+		saveCount++
+		if failNext {
+			return errors.New("simulated write failure")
+		}
+		return nil
+	}
+
+	// First attempt fails to persist -> HTTP 500, and old refresh token is NOT burned.
+	checkTokenError(t, h, form, http.StatusInternalServerError, "server_error")
+	if saveCount != 1 {
+		t.Fatalf("expected 1 save attempt on failed rotation, got %d", saveCount)
+	}
+	if _, ok := store.GetRefreshToken(initial.RefreshToken); !ok {
+		t.Fatal("old refresh token was burned despite persistence error")
+	}
+
+	// Retry once persistence recovers -> succeeds in exactly ONE store write and rotates token.
+	saveCount = 0
+	failNext = false
+	got := exchangeTokens(t, h, form)
+	if saveCount != 1 {
+		t.Fatalf("expected 1 atomic write on public refresh rotation, got %d", saveCount)
+	}
+	if got.RefreshToken == initial.RefreshToken {
+		t.Fatal("expected rotated refresh token on retry")
+	}
+}

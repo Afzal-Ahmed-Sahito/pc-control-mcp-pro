@@ -68,6 +68,30 @@ func BenchmarkCheckPath(b *testing.B) {
 			}
 		}
 	})
+
+	b.Run("walk_checker_with_allowed_and_denied", func(b *testing.B) {
+		cfg := config.DefaultConfig().Policy
+		cfg.AuditLogPath = ""
+		cfg.AllowedPaths = []string{dir}
+		cfg.DeniedPaths = []string{filepath.Join(dir, "secret")}
+		eng, err := New(cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer eng.Close()
+
+		walker := eng.NewPathWalkChecker(false)
+		if err := walker.CheckDir(dir); err != nil {
+			b.Fatal(err)
+		}
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := walker.CheckEntry(target, false, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkRecordAudit(b *testing.B) {

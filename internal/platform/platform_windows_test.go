@@ -3,10 +3,15 @@
 package platform
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,6 +34,9 @@ func TestWin32StructABISizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(comVariant{}); got != 24 {
 		t.Errorf("sizeof(comVariant) = %d, want 24", got)
+	}
+	if got := unsafe.Sizeof(guiThreadInfo{}); got != 72 {
+		t.Errorf("sizeof(guiThreadInfo) = %d, want 72", got)
 	}
 }
 
@@ -68,6 +76,10 @@ func TestParseVirtualKeyAliases(t *testing.T) {
 		"rctrl":    {0xA3, true},
 		"delete":   {0x2E, true},
 		"f12":      {0x7B, false},
+		"f13":      {0x7C, false},
+		"f18":      {0x81, false},
+		"f24":      {0x87, false},
+		" ":        {0x20, false},
 		"a":        {'A', false},
 		"9":        {'9', false},
 	}
@@ -80,9 +92,129 @@ func TestParseVirtualKeyAliases(t *testing.T) {
 		if vk != want.vk || ext != want.ext {
 			t.Errorf("parseVirtualKey(%q) = (0x%X, %t), want (0x%X, %t)", k, vk, ext, want.vk, want.ext)
 		}
+		if err := ValidateKeyName(k); err != nil {
+			t.Errorf("ValidateKeyName(%q) unexpected error: %v", k, err)
+		}
 	}
-	if _, _, err := parseVirtualKey("not_a_real_key"); err == nil {
-		t.Error("expected unknown key to return error")
+	for _, bad := range []string{"", "   ", "not_a_real_key", "f25", "f0"} {
+		if _, _, err := parseVirtualKey(bad); err == nil {
+			t.Errorf("expected parseVirtualKey(%q) to return error", bad)
+		}
+		if err := ValidateKeyName(bad); err == nil {
+			t.Errorf("expected ValidateKeyName(%q) to return error", bad)
+		}
+	}
+}
+
+func TestUnicodeRuneStepAndPacing(t *testing.T) {
+	// CR is skipped.
+	if _, n, delay := unicodeRuneStep('\r'); n != 0 || delay != 0 {
+		t.Fatalf("CR: got n=%d delay=%v, want 0, 0", n, delay)
+	}
+	// LF uses VK_RETURN with safe WinUI 3 / TSF pacing.
+	buf, n, delay := unicodeRuneStep('\n')
+	if n != 2 || buf[0].KI.VK != 0x0D || buf[1].KI.VK != 0x0D || (buf[1].KI.Flags&keyEventFKeyUp) == 0 || delay < 10*time.Millisecond {
+		t.Fatalf("LF: got n=%d vk=(0x%X,0x%X) delay=%v", n, buf[0].KI.VK, buf[1].KI.VK, delay)
+	}
+	// Tab uses VK_TAB with safe pacing.
+	buf, n, delay = unicodeRuneStep('\t')
+	if n != 2 || buf[0].KI.VK != 0x09 || delay < 8*time.Millisecond {
+		t.Fatalf("TAB: got n=%d vk=0x%X delay=%v", n, buf[0].KI.VK, delay)
+	}
+	// BMP char uses KEYEVENTF_UNICODE down+up with safe >=9ms pacing for Win11 Notepad.
+	buf, n, delay = unicodeRuneStep('é')
+	if n != 2 || buf[0].KI.Scan != uint16('é') || (buf[0].KI.Flags&keyEventFUnicode) == 0 || (buf[1].KI.Flags&(keyEventFUnicode|keyEventFKeyUp)) != (keyEventFUnicode|keyEventFKeyUp) || delay < 9*time.Millisecond {
+		t.Fatalf("BMP rune: got n=%d scan=0x%X flags=(0x%X,0x%X) delay=%v", n, buf[0].KI.Scan, buf[0].KI.Flags, buf[1].KI.Flags, delay)
+	}
+	// Non-BMP emoji uses UTF-16 surrogate pair (4 events) with safe pacing.
+	buf, n, delay = unicodeRuneStep('🚀')
+	if n != 4 || buf[0].KI.Scan != 0xD83D || buf[2].KI.Scan != 0xDE80 || delay < 10*time.Millisecond {
+		t.Fatalf("surrogate rune: got n=%d scans=(0x%X,0x%X) delay=%v", n, buf[0].KI.Scan, buf[2].KI.Scan, delay)
+	}
+	// Empty text is a no-op; cancelled context returns immediately.
+	if err := sendUnicodeText(context.Background(), ""); err != nil {
+		t.Fatalf("empty sendUnicodeText: %v", err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sendUnicodeText(cancelled, "abc"); err == nil {
+		t.Fatal("expected cancelled sendUnicodeText to fail")
+	}
+
+	// Safe ASCII VK classification excludes punctuation/dead-key candidates and non-ASCII.
+	for _, r := range []rune{'a', 'Z', '0', '9', ' '} {
+		if !isSafeASCIIVKChar(r) {
+			t.Errorf("expected isSafeASCIIVKChar(%q) == true", r)
+		}
+	}
+	for _, r := range []rune{'!', ':', '`', '\'', '"', 'é', 'م', '日', '🚀', '\n'} {
+		if isSafeASCIIVKChar(r) {
+			t.Errorf("expected isSafeASCIIVKChar(%q) == false", r)
+		}
+	}
+	if _, _, _, ok := resolveASCIIVirtualKey('a', 0, false); ok {
+		t.Error("expected resolveASCIIVirtualKey with zero HKL to fall back to Unicode")
+	}
+	// Verify CapsLock inversion logic using active thread keyboard layout.
+	hkl, _, _ := procGetKeyboardLayout.Call(0)
+	if hkl != 0 {
+		if vk, _, shift, ok := resolveASCIIVirtualKey('A', hkl, false); ok {
+			if vk != 'A' || !shift {
+				t.Errorf("resolveASCIIVirtualKey('A', caps=false) = (0x%X, shift=%t), want ('A', true)", vk, shift)
+			}
+		}
+		if vk, _, shift, ok := resolveASCIIVirtualKey('A', hkl, true); ok {
+			if vk != 'A' || shift {
+				t.Errorf("resolveASCIIVirtualKey('A', caps=true) = (0x%X, shift=%t), want ('A', false)", vk, shift)
+			}
+		}
+		if vk, _, shift, ok := resolveASCIIVirtualKey('a', hkl, true); ok {
+			if vk != 'A' || !shift {
+				t.Errorf("resolveASCIIVirtualKey('a', caps=true) = (0x%X, shift=%t), want ('A', true)", vk, shift)
+			}
+		}
+	}
+}
+
+func TestMouseButtonFlagsAndActionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		btn      string
+		wantDown uint32
+		wantUp   uint32
+	}{
+		{"", mouseEventFLeftDown, mouseEventFLeftUp},
+		{"left", mouseEventFLeftDown, mouseEventFLeftUp},
+		{" LEFT ", mouseEventFLeftDown, mouseEventFLeftUp},
+		{"right", mouseEventFRightDown, mouseEventFRightUp},
+		{"middle", mouseEventFMiddleDown, mouseEventFMiddleUp},
+	} {
+		d, u, err := mouseButtonFlags(tc.btn)
+		if err != nil || d != tc.wantDown || u != tc.wantUp {
+			t.Errorf("mouseButtonFlags(%q) = (0x%X, 0x%X, %v), want (0x%X, 0x%X, nil)", tc.btn, d, u, err, tc.wantDown, tc.wantUp)
+		}
+	}
+	for _, bad := range []string{"bogus_btn", "x1", "side"} {
+		if _, _, err := mouseButtonFlags(bad); err == nil {
+			t.Errorf("expected mouseButtonFlags(%q) to fail", bad)
+		}
+	}
+
+	b := New()
+	defer b.Close()
+	if err := b.MouseAction(context.Background(), MouseActionRequest{Action: "down", Button: "bogus_btn"}); err == nil || !strings.Contains(err.Error(), "left, right, or middle") {
+		t.Errorf("expected MouseAction invalid button error, got: %v", err)
+	}
+	if err := b.MouseAction(context.Background(), MouseActionRequest{Action: "triple_click"}); err == nil || !strings.Contains(err.Error(), "middle_click") {
+		t.Errorf("expected MouseAction unsupported action to list valid options, got: %v", err)
+	}
+	if err := b.KeyboardAction(context.Background(), KeyboardActionRequest{Action: "mash"}); err == nil || !strings.Contains(err.Error(), "type_text") {
+		t.Errorf("expected KeyboardAction unsupported action to list valid options, got: %v", err)
+	}
+	if err := b.KeyboardAction(context.Background(), KeyboardActionRequest{Action: "key_combo"}); err == nil {
+		t.Error("expected empty key_combo to fail")
+	}
+	if err := b.KeyboardAction(context.Background(), KeyboardActionRequest{Action: "key_press", Key: "not_a_key"}); err == nil {
+		t.Error("expected unknown key_press to fail")
 	}
 }
 
@@ -358,8 +490,8 @@ func TestBuildNotifyCommandIsolatesUntrustedInput(t *testing.T) {
 
 	for _, emptyTitle := range []string{"", "   \t\n", "\x00\x07\x7F\uFFFE\uFFFF"} {
 		emptyCmd := buildNotifyCommand(context.Background(), emptyTitle, "")
-		if got := envValues(emptyCmd.Env, notifyTitleEnvKey); len(got) != 1 || got[0] != "PC Control (gemini-pc-mcp)" {
-			t.Errorf("emptyTitle=%q: title env = %q, want default", emptyTitle, got)
+		if got := envValues(emptyCmd.Env, notifyTitleEnvKey); len(got) != 1 || got[0] != "PC Control" {
+			t.Errorf("emptyTitle=%q: title env = %q, want [\"PC Control\"]", emptyTitle, got)
 		}
 		if got := envValues(emptyCmd.Env, notifyMessageEnvKey); len(got) != 1 || got[0] != "" {
 			t.Errorf("emptyTitle=%q: message env = %q, want [\"\"]", emptyTitle, got)
@@ -518,6 +650,400 @@ func BenchmarkUIInspect(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, _, err := p.InspectUI(ctx, opts); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestRecyclePathMissingAndErrorMapping(t *testing.T) {
+	b := New()
+	defer b.Close()
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist.txt")
+	err := b.RecyclePath(context.Background(), missing)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("RecyclePath(missing) = %v, want os.ErrNotExist", err)
+	}
+
+	if err := formatSHFileOpError(2, missing); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("code 2: got %v, want os.ErrNotExist", err)
+	}
+	if err := formatSHFileOpError(3, missing); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("code 3: got %v, want os.ErrNotExist", err)
+	}
+	if err := formatSHFileOpError(5, missing); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("code 5: got %v, want os.ErrPermission", err)
+	}
+	if err := formatSHFileOpError(0x78, missing); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("code 0x78: got %v, want os.ErrPermission", err)
+	}
+	if err := formatSHFileOpError(32, missing); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("code 32: got %v, want in-use message", err)
+	}
+	if err := formatSHFileOpError(99, missing); err == nil || !strings.Contains(err.Error(), "code 99") {
+		t.Errorf("code 99: got %v, want code 99 message", err)
+	}
+}
+
+func TestCaptureScreenValidationAndPaths(t *testing.T) {
+	b := New()
+	defer b.Close()
+	ctx := context.Background()
+
+	// Partial / negative crop regions must be rejected instead of capturing full monitor.
+	for _, tc := range [][2]int{{200, 0}, {0, 200}, {-10, 100}, {100, -10}, {-5, -5}} {
+		if _, err := b.CaptureScreen(ctx, ScreenCaptureOptions{RegionW: tc[0], RegionH: tc[1]}); err == nil {
+			t.Errorf("expected partial crop region %v to fail", tc)
+		}
+	}
+
+	// Out-of-range display index and invalid window handle must fail cleanly.
+	if _, err := b.CaptureScreen(ctx, ScreenCaptureOptions{DisplayIndex: 99}); err == nil {
+		t.Error("expected out-of-range display_index to fail")
+	}
+	if _, err := b.CaptureScreen(ctx, ScreenCaptureOptions{WindowHandle: 0xDEADBEEF}); err == nil {
+		t.Error("expected invalid WindowHandle to fail")
+	}
+
+	// Cancelled context fails promptly.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := b.CaptureScreen(cancelled, ScreenCaptureOptions{}); err == nil {
+		t.Error("expected cancelled CaptureScreen to fail")
+	}
+
+	// Valid small region capture, primary monitor, virtual desktop (-1), foreground monitor (-2).
+	for _, tc := range []struct {
+		name string
+		opts ScreenCaptureOptions
+	}{
+		{"region", ScreenCaptureOptions{RegionX: 0, RegionY: 0, RegionW: 64, RegionH: 48, MaxWidth: 64, Quality: 75}},
+		{"primary", ScreenCaptureOptions{DisplayIndex: 0, MaxWidth: 320, Quality: 70}},
+		{"virtual", ScreenCaptureOptions{DisplayIndex: -1, MaxWidth: 320, Quality: 70}},
+		{"foreground_monitor", ScreenCaptureOptions{DisplayIndex: -2, MaxWidth: 320, Quality: 70}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := b.CaptureScreen(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("CaptureScreen(%s) failed: %v", tc.name, err)
+			}
+			if len(res.JPEG) < 100 || res.MIMEType != "image/jpeg" || res.ImageWidth <= 0 || res.ImageHeight <= 0 {
+				t.Fatalf("unexpected CaptureScreen(%s) result: w=%d h=%d bytes=%d", tc.name, res.ImageWidth, res.ImageHeight, len(res.JPEG))
+			}
+		})
+	}
+}
+
+func TestEmptyListProcessesAndWindowsSerializeAsEmptyArray(t *testing.T) {
+	b := New()
+	defer b.Close()
+	ctx := context.Background()
+
+	procs, err := b.ListProcesses(ctx, "definitely-no-matching-process-xyz-99999")
+	if err != nil {
+		t.Fatalf("ListProcesses failed: %v", err)
+	}
+	if procs == nil {
+		t.Fatal("ListProcesses returned nil slice instead of empty slice")
+	}
+	pb, err := json.Marshal(procs)
+	if err != nil || string(pb) != "[]" {
+		t.Fatalf("ListProcesses JSON = %s (err=%v), want []", string(pb), err)
+	}
+
+	wins, err := b.ListWindows(ctx, "definitely-no-matching-window-xyz-99999")
+	if err != nil {
+		t.Fatalf("ListWindows failed: %v", err)
+	}
+	if wins == nil {
+		t.Fatal("ListWindows returned nil slice instead of empty slice")
+	}
+	wb, err := json.Marshal(wins)
+	if err != nil || string(wb) != "[]" {
+		t.Fatalf("ListWindows JSON = %s (err=%v), want []", string(wb), err)
+	}
+}
+
+func TestSystemInfoInitDPIAndListDisplaysCache(t *testing.T) {
+	b := New()
+	defer b.Close()
+	if err := b.InitDPI(); err != nil {
+		t.Fatalf("InitDPI failed: %v", err)
+	}
+	info, err := b.SystemInfo(context.Background())
+	if err != nil {
+		t.Fatalf("SystemInfo failed: %v", err)
+	}
+	if info.OS != "windows" || info.NumCPU <= 0 || info.TotalMemoryMB == 0 {
+		t.Fatalf("unexpected SystemInfo: %+v", info)
+	}
+	d1, err := b.ListDisplays(context.Background())
+	if err != nil || len(d1) == 0 || !d1[0].Primary {
+		t.Fatalf("ListDisplays #1 failed: d=%+v err=%v", d1, err)
+	}
+	d2, err := b.ListDisplays(context.Background())
+	if err != nil || len(d2) != len(d1) {
+		t.Fatalf("ListDisplays #2 (cached) failed: d=%+v err=%v", d2, err)
+	}
+
+	// ManageWindow validation paths.
+	if _, err := b.ManageWindow(context.Background(), WindowManageRequest{Action: "focus"}); err == nil {
+		t.Error("expected missing handle/title to fail")
+	}
+	if _, err := b.ManageWindow(context.Background(), WindowManageRequest{TitleContains: "definitely-no-window-xyz-99999", Action: "focus"}); err == nil {
+		t.Error("expected non-matching title to fail")
+	}
+	wins, _ := b.ListWindows(context.Background(), "")
+	if len(wins) > 0 {
+		if _, err := b.ManageWindow(context.Background(), WindowManageRequest{Handle: wins[0].Handle, Action: "bogus"}); err == nil || !strings.Contains(err.Error(), "move_resize") {
+			t.Errorf("expected unsupported window action error listing valid options, got: %v", err)
+		}
+		if _, err := b.ManageWindow(context.Background(), WindowManageRequest{Handle: wins[0].Handle, Action: "move_resize", Width: 0, Height: 100}); err == nil {
+			t.Error("expected move_resize with zero width to fail")
+		}
+	}
+}
+
+func TestCOMUIAWorkerCloseBoundsHungWorker(t *testing.T) {
+	w := &comUIAWorker{
+		reqCh:  make(chan comUIAReq),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}), // intentionally never closed to simulate hung COM call
+	}
+	start := time.Now()
+	w.closeWithTimeout(50 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("closeWithTimeout blocked too long on hung COM worker: %v", elapsed)
+	}
+	if err := w.ensureStarted(); err == nil {
+		t.Fatal("expected closed comUIAWorker to reject ensureStarted")
+	}
+}
+
+func TestUIAWorkerCloseUnblocksInFlightQuery(t *testing.T) {
+	// Simulate an active uiaWorker whose stdout never replies while query() holds w.mu.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer inR.Close()
+	defer inW.Close()
+	defer outR.Close()
+	defer outW.Close()
+
+	// Drain stdin writes so query()'s fmt.Fprintf does not block.
+	go func() {
+		_, _ = io.Copy(io.Discard, inR)
+	}()
+
+	// Use a harmless sleeping subprocess that can be killed by close().
+	cmd := exec.Command("cmd.exe", "/C", "ping -n 30 127.0.0.1 >nul")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dummy process: %v", err)
+	}
+
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	w := &uiaWorker{
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		activeProc: cmd.Process,
+		cmd:        cmd,
+		stdin:      inW,
+		stdoutPipe: outR,
+		stdout:     bufio.NewReader(outR),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := w.query(context.Background(), 1234, 10, true, "")
+		errCh <- err
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	start := time.Now()
+	// Closing outW unblocks the simulated ReadString when close() kills the process & closes pipes.
+	go func() {
+		<-stopCtx.Done()
+		_ = outW.Close()
+	}()
+	w.close()
+	elapsed := time.Since(start)
+	if elapsed > 1*time.Second {
+		t.Fatalf("uiaWorker.close() deadlocked behind in-flight query: %v", elapsed)
+	}
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected in-flight query to return error on close")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("in-flight query did not exit after close()")
+	}
+}
+
+func TestNormalizeUIAQueryFastPaths(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   \t\r\n  ", ""},
+		{"save", "save"},
+		{"save draft", "save draft"},
+		{"  save draft  ", "save draft"},
+		{"Save   Draft\tNow", "save draft now"},
+		{"  \u201cHello\u201d   \u2018World\u2019\t ", `"hello" 'world'`},
+		{"Café  مرحبا", "café مرحبا"},
+	}
+	for _, tc := range cases {
+		if got := normalizeUIAQuery(tc.in); got != tc.want {
+			t.Errorf("normalizeUIAQuery(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Already-normalized ASCII input must allocate 0 bytes.
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = normalizeUIAQuery("save button")
+	})
+	if allocs != 0 {
+		t.Errorf("normalizeUIAQuery fast path allocated %.1f allocs/op, want 0", allocs)
+	}
+}
+
+func BenchmarkNormalizeUIAQuery(b *testing.B) {
+	b.Run("ascii_lowercase_fastpath", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = normalizeUIAQuery("save button")
+		}
+	})
+	b.Run("ascii_mixed_case", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = normalizeUIAQuery("  Save   Button  ")
+		}
+	})
+	b.Run("unicode_smart_quotes", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = normalizeUIAQuery("  \u201cSave\u201d  \u2018Draft\u2019 ")
+		}
+	})
+}
+
+// TestLiveNotepadTypeTextLossless is an opt-in live desktop regression test for BUG-H1
+// (Windows 11 WinUI 3 Notepad character drops/stuttering). Run with GEMINI_PC_MCP_TEST_DESKTOP=1.
+func TestLiveNotepadTypeTextLossless(t *testing.T) {
+	if os.Getenv("GEMINI_PC_MCP_TEST_DESKTOP") != "1" {
+		t.Skip("set GEMINI_PC_MCP_TEST_DESKTOP=1 to run live Windows 11 Notepad typing test")
+	}
+
+	b := New().(*windowsBackend)
+	defer b.Close()
+	_ = b.InitDPI()
+	ctx := context.Background()
+
+	payloads := []struct {
+		name string
+		text string
+	}{
+		{
+			name: "ascii_64",
+			text: "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789",
+		},
+		{
+			name: "mixed_unicode_multiline",
+			text: "Notepad Win11 E2E: The quick brown fox 0123456789! Café مرحبا 日本語 🚀\nLine 2 after Enter",
+		},
+	}
+
+	tmpDir := t.TempDir()
+	for _, payload := range payloads {
+		for run := 1; run <= 5; run++ {
+			t.Run(fmt.Sprintf("%s_run%d", payload.name, run), func(t *testing.T) {
+				fileName := fmt.Sprintf("notepad_test_%s_run%d.txt", payload.name, run)
+				filePath := filepath.Join(tmpDir, fileName)
+				if err := os.WriteFile(filePath, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				cmd := exec.Command("notepad.exe", filePath)
+				if err := cmd.Start(); err != nil {
+					t.Fatalf("start notepad: %v", err)
+				}
+				var hwnd uint64
+				defer func() {
+					if hwnd != 0 {
+						_, _ = b.ManageWindow(ctx, WindowManageRequest{Handle: hwnd, Action: "close"})
+						time.Sleep(250 * time.Millisecond)
+					}
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+						_, _ = cmd.Process.Wait()
+					}
+				}()
+
+				// Wait for the Notepad window matching our unique temp filename.
+				deadline := time.Now().Add(8 * time.Second)
+				for time.Now().Before(deadline) {
+					wins, _ := b.ListWindows(ctx, fileName)
+					if len(wins) > 0 {
+						hwnd = wins[0].Handle
+						break
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+				if hwnd == 0 {
+					t.Fatalf("Notepad window for %q did not appear", fileName)
+				}
+
+				if _, err := b.ManageWindow(ctx, WindowManageRequest{
+					Handle: hwnd, Action: "move_resize", X: 140, Y: 100, Width: 760, Height: 480,
+				}); err != nil {
+					t.Fatalf("move_resize Notepad: %v", err)
+				}
+				time.Sleep(250 * time.Millisecond)
+
+				// Click inside the Notepad text editor area via UIA (fallback to window center).
+				elems, _, _ := b.InspectUI(ctx, UIInspectOptions{WindowHandle: hwnd, MaxElements: 60, InteractiveOnly: true, Query: "Text editor"})
+				if len(elems) > 0 {
+					_ = b.MouseAction(ctx, MouseActionRequest{Action: "click", X: elems[0].CenterX, Y: elems[0].CenterY})
+				} else {
+					_ = b.MouseAction(ctx, MouseActionRequest{Action: "click", X: 520, Y: 340})
+				}
+				time.Sleep(200 * time.Millisecond)
+
+				// Ensure editor is empty before typing.
+				_ = b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_combo", Keys: []string{"ctrl", "a"}})
+				time.Sleep(60 * time.Millisecond)
+				_ = b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_press", Key: "backspace"})
+				time.Sleep(100 * time.Millisecond)
+
+				if err := b.KeyboardAction(ctx, KeyboardActionRequest{Action: "type_text", Text: payload.text}); err != nil {
+					t.Fatalf("type_text failed: %v", err)
+				}
+				time.Sleep(250 * time.Millisecond)
+
+				// Save via Ctrl+S and wait for disk flush.
+				if err := b.KeyboardAction(ctx, KeyboardActionRequest{Action: "key_combo", Keys: []string{"ctrl", "s"}}); err != nil {
+					t.Fatalf("Ctrl+S failed: %v", err)
+				}
+
+				want := strings.ReplaceAll(payload.text, "\n", "\r\n")
+				var got string
+				saveDeadline := time.Now().Add(4 * time.Second)
+				for time.Now().Before(saveDeadline) {
+					raw, err := os.ReadFile(filePath)
+					if err == nil && len(raw) > 0 {
+						got = strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+						if got == want || got == payload.text {
+							break
+						}
+					}
+					time.Sleep(150 * time.Millisecond)
+				}
+				if got != want && got != payload.text {
+					t.Fatalf("Notepad saved content mismatch:\n got: %q\nwant: %q", got, want)
+				}
+			})
 		}
 	}
 }

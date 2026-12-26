@@ -8,9 +8,11 @@ PRs, bug reports, and platform ports are welcome.
 cmd/gemini-pc-mcp/     CLI entrypoint (start, init, doctor, revoke, version)
 internal/auth/         Embedded OAuth 2.1 server, DPAPI store, consent UI
 internal/config/       YAML config loader, env overrides, validation
+internal/overlay/      Click-through glowing screen-edge overlay (Windows and Linux/X11)
 internal/platform/     OS abstraction interface (platform.go) + build-tagged backends
 internal/policy/       Permission profiles, kill-switch, rate limiter, JSONL audit log
 internal/server/       MCP server setup, Streamable HTTP / Stdio transports, local /ui
+internal/tray/         Windows system tray icon and menu (--tray)
 internal/tunnel/       Tunnel runners (tailscale, ngrok, cloudflared)
 pkg/tools/             Modular MCP tool packs (shell, fs, gui, window, system)
 ```
@@ -40,11 +42,12 @@ Linux desktop integration requires an active X11 session and the XTEST extension
 
 All OS-specific logic lives behind the `Platform` interface in `internal/platform/platform.go`.
 
-- `windows.go`, `screen_windows.go`, `input_windows.go`, `window_windows.go`, `extra_windows.go` implement Windows natively.
-- `linux.go`, `screen_linux.go`, `input_linux.go`, and `window_linux.go` implement Linux/X11.
-- `other.go` provides minimal fallbacks for operating systems without a backend.
+- `screen.go` contains shared screen capture helpers used across backends.
+- `windows.go`, `screen_windows.go`, `input_windows.go`, `window_windows.go`, `extra_windows.go`, and `uia_windows.go` implement Windows natively.
+- `linux.go`, `screen_linux.go`, `input_linux.go`, `window_linux.go`, and `accessibility_linux.go` implement Linux/X11 and AT-SPI.
+- `other.go` provides minimal fallback stubs for operating systems without a backend (including macOS).
 
-Linux Wayland control and macOS support are not implemented. Keep OS-specific code behind build tags and preserve the shared `Platform` contract.
+Published release archives target Windows and Linux/X11 only. Linux Wayland control and macOS desktop control are not implemented, and macOS is excluded from release archives until a real `darwin` backend exists. Keep OS-specific code behind build tags and preserve the shared `Platform` contract.
 
 ## Adding a new tool
 

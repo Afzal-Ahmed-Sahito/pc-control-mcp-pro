@@ -492,10 +492,10 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.RLock()
-	locked := time.Now().Before(s.pinLockedUntil)
+	lockedUntil := s.pinLockedUntil
 	s.mu.RUnlock()
-	if locked {
-		http.Error(w, "pairing is temporarily locked after too many invalid PIN attempts; try again later", http.StatusTooManyRequests)
+	if rem := time.Until(lockedUntil); rem > 0 {
+		s.renderLockoutPage(w, rem)
 		return
 	}
 
@@ -574,9 +574,9 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	if time.Now().Before(s.pinLockedUntil) {
+	if rem := time.Until(s.pinLockedUntil); rem > 0 {
 		s.mu.Unlock()
-		http.Error(w, "pairing is temporarily locked after too many invalid PIN attempts; try again later", http.StatusTooManyRequests)
+		s.renderLockoutPage(w, rem)
 		return
 	}
 	s.prunePendingLocked()
@@ -644,7 +644,7 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 	pa, ok := s.pending[nonce]
 	if !ok {
 		s.mu.Unlock()
-		http.Error(w, "authorization request expired or invalid — please restart pairing from Gemini", http.StatusBadRequest)
+		http.Error(w, "authorization request expired or invalid; please restart pairing from your MCP client", http.StatusBadRequest)
 		return
 	}
 	if decision != "approve" {
@@ -863,7 +863,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		boundResource = s.BaseURL(r) + "/mcp"
 	}
 
-	s.issueAndRespondTokens(w, "authorization_code", client, strings.Fields(ac.Scope), boundResource, "")
+	s.issueAndRespondTokens(w, "authorization_code", client, strings.Fields(ac.Scope), boundResource, "", "")
 }
 
 func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret, authMethod string, params url.Values) {
@@ -902,23 +902,15 @@ func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clie
 		}
 		resource = reqRes
 	}
-	// Confidential clients can retry a lost response. Public clients must rotate.
-	if !isConfidentialClient(client) {
-		consumed, ok, err := s.store.ConsumeRefreshToken(rawRefresh)
-		if err != nil {
-			s.writeTokenError(w, http.StatusInternalServerError, "refresh_token", clientID, "server_error", "failed to persist token rotation")
-			return
-		}
-		if !ok || time.Now().After(consumed.ExpiresAt) {
-			s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_grant", "refresh_token is invalid or expired")
-			return
-		}
-		rawRefresh = ""
+	// Confidential clients can retry a lost response. Public clients atomically rotate in one store write.
+	if isConfidentialClient(client) {
+		s.issueAndRespondTokens(w, "refresh_token", client, rec.Scopes, resource, rawRefresh, "")
+		return
 	}
-	s.issueAndRespondTokens(w, "refresh_token", client, rec.Scopes, resource, rawRefresh)
+	s.issueAndRespondTokens(w, "refresh_token", client, rec.Scopes, resource, "", rawRefresh)
 }
 
-func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, client *Client, scopes []string, resource, rawRefresh string) {
+func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, client *Client, scopes []string, resource, preserveRawRefresh, rotateFromRefresh string) {
 	if len(scopes) == 0 {
 		scopes = []string{DefaultScope}
 	}
@@ -927,8 +919,8 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, 
 		s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate access token")
 		return
 	}
-	preserveRefresh := rawRefresh != ""
-	if !preserveRefresh {
+	rawRefresh := preserveRawRefresh
+	if rawRefresh == "" {
 		rawRefresh, err = randomToken(36)
 		if err != nil {
 			s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate refresh token")
@@ -955,9 +947,12 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, 
 		IssuedAt:   now,
 		ExpiresAt:  now.Add(s.refreshTTL),
 	}
-	if preserveRefresh {
-		err = s.store.RefreshTokens(rawRefresh, accessRec, refreshRec)
-	} else {
+	switch {
+	case preserveRawRefresh != "":
+		err = s.store.RefreshTokens(preserveRawRefresh, accessRec, refreshRec)
+	case rotateFromRefresh != "":
+		err = s.store.RotateRefreshToken(rotateFromRefresh, accessRec, refreshRec)
+	default:
 		err = s.store.PutTokens(accessRec, refreshRec)
 	}
 	if err != nil {
@@ -1206,12 +1201,63 @@ func (s *Server) renderConsentPage(w http.ResponseWriter, pa *pendingAuth, errMs
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Note: intentionally omit form-action 'self' because Chromium enforces form-action
 	// across HTTP 302 redirects, which would block the OAuth callback to external clients.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	_ = consentTmpl.Execute(w, data)
 }
+
+func (s *Server) renderLockoutPage(w http.ResponseWriter, remaining time.Duration) {
+	secs := int(remaining.Round(time.Second).Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	waitText := fmt.Sprintf("%ds", secs)
+	if secs >= 60 {
+		waitText = fmt.Sprintf("%dm %ds", secs/60, secs%60)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_ = lockoutTmpl.Execute(w, struct {
+		HostName string
+		WaitText string
+	}{
+		HostName: hostnameOrDefault(),
+		WaitText: waitText,
+	})
+}
+
+var lockoutTmpl = template.Must(template.New("lockout").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pairing locked - gemini-pc-mcp</title>
+<style>
+  :root { color-scheme: dark; --bg: #09090b; --surface: #111114; --border: rgba(255,255,255,0.09); --text: #fafafa; --text-2: #a1a1aa; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  .box { background: var(--surface); border: 1px solid var(--border); max-width: 420px; width: 100%; padding: 24px; }
+  h1 { margin: 0 0 8px; font-size: 17px; font-weight: 600; color: #fca5a5; }
+  p { margin: 0 0 10px; color: var(--text-2); font-size: 13.5px; line-height: 1.5; }
+  p:last-child { margin-bottom: 0; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>Pairing temporarily locked</h1>
+  <p>Too many invalid Pairing PIN attempts were received for <strong>{{.HostName}}</strong>.</p>
+  <p>Try again in <strong>{{.WaitText}}</strong>. If you are using an automatic Pairing PIN, check your terminal or local dashboard for the rotated PIN before retrying.</p>
+</div>
+</body>
+</html>`))
 
 var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <html lang="en">
@@ -1351,7 +1397,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
   <form method="POST" action="/oauth/authorize">
     <input type="hidden" name="nonce" value="{{.Nonce}}">
     <label for="pin">{{if .IsPassphrase}}Host passphrase{{else}}Pairing PIN (from terminal or tray){{end}}</label>
-    <input id="pin" name="pin" type="{{if .IsPassphrase}}password{{else}}text{{end}}" autocomplete="off" autofocus placeholder="{{if .IsPassphrase}}Enter passphrase{{else}}482-915{{end}}">
+    <input id="pin" name="pin" type="{{if .IsPassphrase}}password{{else}}text{{end}}" {{if .IsPassphrase}}autocomplete="off"{{else}}inputmode="numeric" autocomplete="one-time-code"{{end}} autofocus placeholder="{{if .IsPassphrase}}Enter passphrase{{else}}482-915{{end}}">
     <div class="btns">
       <button class="approve" type="submit" name="decision" value="approve">Approve access</button>
       <button class="deny" type="submit" name="decision" value="deny">Deny</button>

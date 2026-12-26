@@ -82,6 +82,26 @@ func (c *CancelController) Trigger() int {
 	return len(cancels)
 }
 
+// CancelActive cancels every in-flight tool call immediately without activating
+// the Esc cooldown window. Used by global pause and graceful shutdown.
+// Returns the number of active tool calls that were cancelled.
+func (c *CancelController) CancelActive() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(c.active))
+	for _, fn := range c.active {
+		cancels = append(cancels, fn)
+	}
+	c.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	return len(cancels)
+}
+
 // HasActive reports whether at least one tool call is currently executing.
 func (c *CancelController) HasActive() bool {
 	if c == nil {
@@ -95,6 +115,26 @@ func (c *CancelController) HasActive() bool {
 
 type sessionClientNameKey struct{}
 type readOnlyBatchKey struct{}
+type httpRequestDoneKey struct{}
+
+// WithHTTPRequestDone attaches an HTTP request's Done() channel to ctx so tool and
+// resource invocations still cancel promptly on client disconnect even when the MCP
+// transport detaches the outer request context (e.g. go-sdk on MCP 2025-03-26/2025-06-18).
+func WithHTTPRequestDone(ctx context.Context, done <-chan struct{}) context.Context {
+	if done == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, httpRequestDoneKey{}, done)
+}
+
+// HTTPRequestDone returns the HTTP request Done() channel attached via WithHTTPRequestDone, if any.
+func HTTPRequestDone(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	ch, _ := ctx.Value(httpRequestDoneKey{}).(<-chan struct{})
+	return ch
+}
 
 // WithReadOnlyBatch marks ctx as executing inside a batch_read meta-tool call.
 func WithReadOnlyBatch(ctx context.Context) context.Context {

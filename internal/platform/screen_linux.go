@@ -88,6 +88,9 @@ func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpti
 	if opts.WindowHandle > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("window handle %#x is outside the X11 window ID range", opts.WindowHandle)
 	}
+	if (opts.RegionW != 0 || opts.RegionH != 0) && (opts.RegionW <= 0 || opts.RegionH <= 0) {
+		return nil, fmt.Errorf("invalid capture region dimensions %dx%d: both region_w and region_h must be > 0", opts.RegionW, opts.RegionH)
+	}
 	conn, screen, err := openX11()
 	if err != nil {
 		return nil, err

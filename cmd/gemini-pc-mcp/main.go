@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -65,7 +66,11 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Print(`gemini-pc-mcp — Full-control Computer-Use MCP Server for the Gemini App & MCP Clients
+	writeUsage(os.Stdout)
+}
+
+func writeUsage(w io.Writer) {
+	fmt.Fprint(w, `gemini-pc-mcp: Full-control Computer-Use MCP Server for the Gemini App and MCP Clients
 
 Usage:
   gemini-pc-mcp <command> [flags]
@@ -78,15 +83,15 @@ Commands:
   version    Print version information
 
 Quickstart (Gemini Web / Mobile App):
-  gemini-pc-mcp start --tunnel ngrok
+  gemini-pc-mcp start --tunnel tailscale
 
-Quickstart (Local Stdio — Gemini CLI / Claude Desktop / Cursor):
+Quickstart (Local Stdio: Gemini CLI / Claude Desktop / Cursor):
   gemini-pc-mcp start --transport stdio
 `)
 }
 
 func cmdStart(args []string) error {
-	fs := flag.NewFlagSet("start", flag.ExitOnError)
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "Path to config.yaml")
 	transport := fs.String("transport", "http", "Transport mode: http (Gemini App / remote) or stdio (local CLI/IDE)")
 	host := fs.String("host", "", "Local bind host (default 127.0.0.1)")
@@ -99,7 +104,15 @@ func cmdStart(args []string) error {
 	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay while Gemini controls your PC")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
 	enableTray := fs.Bool("tray", false, "Show system tray controls when supported by the platform")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments for start: %s", strings.Join(fs.Args(), " "))
+	}
 
 	portFlagSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -178,6 +191,9 @@ func cmdStart(args []string) error {
 	defer stop()
 
 	mode := strings.ToLower(strings.TrimSpace(*transport))
+	reg := tools.NewRegistry()
+	defer reg.Close()
+
 	buildMCPServer := func(pubURL string) *mcp.Server {
 		return server.NewMCPServer(tools.Dependencies{
 			Policy:    pol,
@@ -185,6 +201,7 @@ func cmdStart(args []string) error {
 			Transport: mode,
 			PublicURL: pubURL,
 			Cancel:    cancelCtrl,
+			Registry:  reg,
 			OnActivity: func(toolName, label string) {
 				if toolName == "notify" {
 					// Notifications typically signal the end of a task; drop the border right away.
@@ -207,19 +224,26 @@ func cmdStart(args []string) error {
 		if w, ok := plat.(interface{ Warmup() }); ok {
 			w.Warmup()
 		}
-		return server.RunStdio(ctx, mcpSrv)
+		err := server.RunStdio(ctx, mcpSrv)
+		cancelCtrl.CancelActive()
+		reg.Close()
+		return err
 	}
 	if mode != "http" {
 		return fmt.Errorf("unsupported --transport %q: must be http or stdio", mode)
 	}
 
-	dataDir, err := config.DataDir()
+	dataDir, err := cfg.ResolveDataDir()
 	if err != nil {
 		return err
 	}
-	authStore, err := auth.NewStore(filepath.Join(dataDir, "oauth_state.dat"))
+	statePath := filepath.Join(dataDir, "oauth_state.dat")
+	authStore, err := auth.NewStore(statePath)
 	if err != nil {
-		return err
+		if errors.Is(err, auth.ErrCorruptState) {
+			return fmt.Errorf("OAuth state at %s is unreadable or corrupted (%w); run `gemini-pc-mcp revoke` to reset it", statePath, err)
+		}
+		return fmt.Errorf("load OAuth state at %s: %w", statePath, err)
 	}
 	authSrv, err := auth.NewServer(auth.Options{
 		Config:        cfg.Auth,
@@ -242,6 +266,7 @@ func cmdStart(args []string) error {
 	liveHandler := &swappableHandler{}
 	httpSrv := &http.Server{
 		Handler:           liveHandler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
@@ -275,7 +300,13 @@ func cmdStart(args []string) error {
 	// Construct the MCP server after tunnel discovery so Implementation.Icons
 	// includes the live HTTPS /icon.png and /icon.svg URLs.
 	mcpSrv := buildMCPServer(authSrv.PublicURL())
-	liveHandler.Set(server.NewHTTPHandler(mcpSrv, authSrv, pol))
+	liveHandler.Set(server.NewHTTPHandler(mcpSrv, authSrv, pol, server.HTTPHandlerOptions{
+		OnPause: func(paused bool) {
+			if paused {
+				cancelCtrl.CancelActive()
+			}
+		},
+	}))
 
 	printBanner(cfg, ln.Addr().String(), authSrv)
 
@@ -286,6 +317,9 @@ func cmdStart(args []string) error {
 			TogglePause: func() bool {
 				next := !pol.Paused()
 				pol.SetPaused(next)
+				if next {
+					cancelCtrl.CancelActive()
+				}
 				return next
 			},
 			OpenDashboard: func() {
@@ -311,9 +345,19 @@ func cmdStart(args []string) error {
 		defer trayIcon.Close()
 	}
 
+	return waitForHTTPShutdown(ctx, errCh, httpSrv, cancelCtrl, reg)
+}
+
+func waitForHTTPShutdown(ctx context.Context, errCh <-chan error, httpSrv *http.Server, cancelCtrl *tools.CancelController, reg *tools.Registry) error {
 	select {
 	case <-ctx.Done():
 		fmt.Println("\nShutting down gemini-pc-mcp...")
+		if cancelCtrl != nil {
+			cancelCtrl.CancelActive()
+		}
+		if reg != nil {
+			reg.Close()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
@@ -366,7 +410,7 @@ func printBanner(cfg *config.Config, listenAddr string, authSrv *auth.Server) {
 	}
 	fmt.Println("  ──────────────────────────────────────────────────────────")
 	if pub != "" {
-		fmt.Println("  In Gemini (gemini.google.com): Settings -> Connected Apps -> Add a custom app")
+		fmt.Println("  In Gemini (gemini.google.com): Settings -> Connected Apps -> Custom apps")
 		fmt.Printf("  Paste: %s/mcp\n", pub)
 	}
 	fmt.Println("  Press Ctrl+C to stop (instant kill-switch).")
@@ -374,10 +418,18 @@ func printBanner(cfg *config.Config, listenAddr string, authSrv *auth.Server) {
 }
 
 func cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	output := fs.String("output", "", "Output config path (default: per-user application config directory)")
 	force := fs.Bool("force", false, "Overwrite existing config file")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments for init: %s", strings.Join(fs.Args(), " "))
+	}
 
 	target := *output
 	if target == "" {
@@ -392,86 +444,140 @@ func cmdInit(args []string) error {
 			return fmt.Errorf("config already exists at %s (pass --force to overwrite)", target)
 		}
 	}
-	if err := config.Save(target, config.DefaultConfig()); err != nil {
+	if err := config.SaveDefaultTemplate(target); err != nil {
 		return err
 	}
 	fmt.Printf("Created default configuration at %s\n", target)
 	return nil
 }
 
-func cmdDoctor(args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.yaml")
-	_ = fs.Parse(args)
+func doctorShellBins(goos string) []string {
+	if goos == "windows" {
+		return []string{"pwsh", "powershell.exe", "cmd.exe"}
+	}
+	return []string{"sh", "bash", "zsh", "pwsh"}
+}
 
-	fmt.Printf("gemini-pc-mcp doctor (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
-	fmt.Println("────────────────────────────────────────")
+func doctorDesktopCheck(goos string, plat platform.Platform, out io.Writer) {
+	if goos == "darwin" {
+		fmt.Fprintln(out, "[WARN] macOS backend is currently stubbed (shell/fs only; GUI/window tools unsupported)")
+		return
+	}
+	if err := plat.InitDPI(); err != nil {
+		if goos == "linux" {
+			fmt.Fprintf(out, "[WARN] X11 desktop session: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "[WARN] DPI awareness: %v\n", err)
+		}
+		return
+	}
+	if goos == "linux" {
+		displays, err := plat.ListDisplays(context.Background())
+		if err != nil {
+			fmt.Fprintf(out, "[WARN] X11 displays: %v\n", err)
+		} else {
+			fmt.Fprintf(out, "[OK]   X11 desktop session (%d display(s))\n", len(displays))
+		}
+		return
+	}
+	fmt.Fprintln(out, "[OK]   DPI awareness initialized")
+}
+
+func cmdDoctor(args []string) error {
+	return runDoctor(args, os.Stdout, runtime.GOOS)
+}
+
+func runDoctor(args []string, out io.Writer, goos string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "Path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments for doctor: %s", strings.Join(fs.Args(), " "))
+	}
+
+	failures := 0
+	fmt.Fprintf(out, "gemini-pc-mcp doctor (%s/%s)\n", goos, runtime.GOARCH)
+	fmt.Fprintln(out, "----------------------------------------")
 
 	plat := platform.New()
 	defer plat.Close()
-	if err := plat.InitDPI(); err != nil {
-		if runtime.GOOS == "linux" {
-			fmt.Printf("[WARN] X11 desktop session: %v\n", err)
-		} else {
-			fmt.Printf("[WARN] DPI awareness: %v\n", err)
-		}
-	} else if runtime.GOOS == "linux" {
-		displays, err := plat.ListDisplays(context.Background())
-		if err != nil {
-			fmt.Printf("[WARN] X11 displays: %v\n", err)
-		} else {
-			fmt.Printf("[OK]   X11 desktop session (%d display(s))\n", len(displays))
-		}
-	} else {
-		fmt.Println("[OK]   DPI awareness initialized")
-	}
+	doctorDesktopCheck(goos, plat, out)
 
 	info, err := plat.SystemInfo(context.Background())
 	if err != nil {
-		fmt.Printf("[FAIL] System info: %v\n", err)
+		fmt.Fprintf(out, "[FAIL] System info: %v\n", err)
+		failures++
 	} else {
-		fmt.Printf("[OK]   Host: %s (%d CPUs, %d MB RAM)\n", info.Hostname, info.NumCPU, info.TotalMemoryMB)
+		fmt.Fprintf(out, "[OK]   Host: %s (%d CPUs, %d MB RAM)\n", info.Hostname, info.NumCPU, info.TotalMemoryMB)
 	}
 
 	if _, err := plat.ClipboardGet(context.Background()); err != nil {
-		fmt.Printf("[WARN] Clipboard access: %v\n", err)
+		fmt.Fprintf(out, "[WARN] Clipboard access: %v\n", err)
 	} else {
-		fmt.Println("[OK]   Clipboard accessible")
+		fmt.Fprintln(out, "[OK]   Clipboard accessible")
 	}
 
-	shellBins := []string{"pwsh", "powershell.exe", "cmd.exe"}
-	if runtime.GOOS == "linux" {
-		shellBins = []string{"sh", "bash", "zsh", "pwsh"}
-	}
-	for _, shellBin := range shellBins {
+	for _, shellBin := range doctorShellBins(goos) {
 		if p, err := exec.LookPath(shellBin); err == nil {
-			fmt.Printf("[OK]   Shell available: %s (%s)\n", shellBin, p)
+			fmt.Fprintf(out, "[OK]   Shell available: %s (%s)\n", shellBin, p)
 		}
 	}
 
 	foundTunnel := false
 	for _, tBin := range []string{"ngrok", "cloudflared", "tailscale"} {
-		if p, err := exec.LookPath(tBin); err == nil {
-			fmt.Printf("[OK]   Tunnel available: %s (%s)\n", tBin, p)
+		if p, err := tunnel.FindBinary(tBin); err == nil {
+			fmt.Fprintf(out, "[OK]   Tunnel available: %s (%s)\n", tBin, p)
 			foundTunnel = true
 		}
 	}
 	if !foundTunnel {
-		fmt.Println("[WARN] No tunnel CLI found in PATH (install ngrok, cloudflared, or tailscale for remote Gemini App access)")
+		fmt.Fprintln(out, "[WARN] No tunnel CLI found (install tailscale, cloudflared, or ngrok for remote Gemini App access)")
 	}
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		fmt.Printf("[FAIL] Config: %v\n", err)
+	if p, err := exec.LookPath("tesseract"); err == nil {
+		fmt.Fprintf(out, "[OK]   Optional OCR available: tesseract (%s)\n", p)
 	} else {
-		fmt.Printf("[OK]   Config valid (profile=%s, listen=%s)\n", cfg.Policy.Profile, cfg.ListenAddr())
+		fmt.Fprintln(out, "[INFO] Optional OCR: tesseract not found in PATH (screen_capture ocr=true requires tesseract)")
 	}
 
-	if dir, err := config.DataDir(); err == nil {
-		if st, err := auth.NewStore(filepath.Join(dir, "oauth_state.dat")); err == nil {
+	cfg, loadedFrom, err := config.LoadWithSource(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(out, "[FAIL] Config: %v\n", err)
+		failures++
+	} else if loadedFrom != "" {
+		fmt.Fprintf(out, "[OK]   Config valid (loaded from %s; profile=%s, listen=%s)\n", loadedFrom, cfg.Policy.Profile, cfg.ListenAddr())
+	} else {
+		fmt.Fprintf(out, "[OK]   Config valid (built-in defaults; profile=%s, listen=%s)\n", cfg.Policy.Profile, cfg.ListenAddr())
+	}
+
+	var dataDir string
+	if cfg != nil {
+		dataDir, err = cfg.ResolveDataDir()
+	} else {
+		dataDir, err = config.DataDir()
+	}
+	if err != nil {
+		fmt.Fprintf(out, "[FAIL] OAuth store: %v\n", err)
+		failures++
+	} else {
+		statePath := filepath.Join(dataDir, "oauth_state.dat")
+		if st, stErr := auth.NewStore(statePath); stErr != nil {
+			fmt.Fprintf(out, "[FAIL] OAuth store: %v\n", stErr)
+			failures++
+		} else {
 			c, a, r := st.Stats()
-			fmt.Printf("[OK]   OAuth store: %d clients, %d access tokens, %d refresh tokens\n", c, a, r)
+			fmt.Fprintf(out, "[OK]   OAuth store: %d clients, %d access tokens, %d refresh tokens\n", c, a, r)
 		}
+	}
+
+	if failures > 0 {
+		return fmt.Errorf("doctor found %d failing check(s)", failures)
 	}
 	return nil
 }
@@ -500,8 +606,21 @@ func cmdRevoke(args []string) error {
 	host := fs.String("host", "", "Local bind host of running daemon (default from config)")
 	port := fs.Int("port", 0, "Local listen port of running daemon (default from config)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments for revoke: %s", strings.Join(fs.Args(), " "))
+	}
+
+	portFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			portFlagSet = true
+		}
+	})
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -511,10 +630,16 @@ func cmdRevoke(args []string) error {
 		cfg = config.DefaultConfig()
 	}
 	if *host != "" {
-		cfg.Server.Host = *host
+		cfg.Server.Host = strings.TrimSpace(*host)
 	}
-	if *port > 0 {
+	if portFlagSet {
 		cfg.Server.Port = *port
+	}
+	if !config.IsLoopbackHost(cfg.Server.Host) {
+		return fmt.Errorf("invalid --host %q: must be a loopback address (127.0.0.1, localhost, or ::1)", cfg.Server.Host)
+	}
+	if cfg.Server.Port < 1 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("invalid --port %d: must be 1-65535", cfg.Server.Port)
 	}
 
 	if handled, err := revokeViaRunningDaemon(cfg.ListenAddr()); handled {
@@ -525,13 +650,29 @@ func cmdRevoke(args []string) error {
 		return nil
 	}
 
-	dir, err := config.DataDir()
+	dir, err := cfg.ResolveDataDir()
 	if err != nil {
 		return err
 	}
-	st, err := auth.NewStore(filepath.Join(dir, "oauth_state.dat"))
+	statePath := filepath.Join(dir, "oauth_state.dat")
+	st, err := auth.NewStore(statePath)
 	if err != nil {
-		return err
+		if !errors.Is(err, auth.ErrCorruptState) {
+			return err
+		}
+		backupPath := fmt.Sprintf("%s.corrupt-%d", statePath, time.Now().Unix())
+		if renErr := os.Rename(statePath, backupPath); renErr == nil {
+			fmt.Fprintf(os.Stderr, "Warning: OAuth state at %s was corrupted (%v); quarantined to %s and resetting store.\n", statePath, err, backupPath)
+		} else {
+			if remErr := os.Remove(statePath); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				return fmt.Errorf("remove corrupt OAuth state %s: %w", statePath, remErr)
+			}
+			fmt.Fprintf(os.Stderr, "Warning: OAuth state at %s was corrupted (%v); removed and resetting store.\n", statePath, err)
+		}
+		st, err = auth.NewStore(statePath)
+		if err != nil {
+			return err
+		}
 	}
 	if err := st.RevokeAll(); err != nil {
 		return err

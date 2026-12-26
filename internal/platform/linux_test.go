@@ -5,6 +5,7 @@ package platform
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"image/jpeg"
 	"math"
 	"os"
@@ -65,15 +66,40 @@ func TestLinuxKeySym(t *testing.T) {
 		input string
 		want  uint32
 	}{
+		{input: " ", want: 0x20},
 		{input: "A", want: 'A'},
 		{input: "ctrl", want: 0xffe3},
 		{input: "spacebar", want: 0x20},
 		{input: "bs", want: 0xff08},
 		{input: "apps", want: 0xff67},
+		{input: "menu", want: 0xff67},
+		{input: "prtscn", want: 0xff61},
+		{input: "print", want: 0xff61},
+		{input: "minus", want: '-'},
+		{input: "dash", want: '-'},
+		{input: "underscore", want: '_'},
+		{input: "plus", want: '+'},
+		{input: "equal", want: '='},
+		{input: "equals", want: '='},
 		{input: "add", want: 0xffab},
 		{input: "subtract", want: 0xffad},
 		{input: "multiply", want: 0xffaa},
 		{input: "divide", want: 0xffaf},
+		{input: "numpad_add", want: 0xffab},
+		{input: "numpad_subtract", want: 0xffad},
+		{input: "numpad_multiply", want: 0xffaa},
+		{input: "numpad_divide", want: 0xffaf},
+		{input: "decimal", want: 0xffae},
+		{input: "numpad_decimal", want: 0xffae},
+		{input: "lbracket", want: '['},
+		{input: "rbracket", want: ']'},
+		{input: "backslash", want: '\\'},
+		{input: "semicolon", want: ';'},
+		{input: "quote", want: '\''},
+		{input: "comma", want: ','},
+		{input: "period", want: '.'},
+		{input: "slash", want: '/'},
+		{input: "backtick", want: '`'},
 		{input: "numpad0", want: 0xffb0},
 		{input: "numpad9", want: 0xffb9},
 		{input: "F12", want: 0xffc9},
@@ -87,6 +113,142 @@ func TestLinuxKeySym(t *testing.T) {
 		if uint32(got) != tc.want {
 			t.Errorf("linuxKeySym(%q) = %#x, want %#x", tc.input, got, tc.want)
 		}
+	}
+	for _, invalid := range []string{"", "   ", "not_a_real_key"} {
+		if _, err := linuxKeySym(invalid); err == nil {
+			t.Errorf("linuxKeySym(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
+func TestResolveX11KeyComboUppercaseNoImplicitShift(t *testing.T) {
+	// Keycode 8: ctrl, 9: shift, 10: c/C, 11: =/+, 12: space
+	mapping := x11KeyboardMapping{
+		minKeycode: 8,
+		perKeycode: 2,
+		keysyms: []xproto.Keysym{
+			0xffe3, 0,
+			0xffe1, 0,
+			'c', 'C',
+			'=', '+',
+			0x20, 0,
+		},
+	}
+
+	got, err := resolveX11KeyCombo(mapping, []string{"ctrl", "C"})
+	if err != nil {
+		t.Fatalf("resolveX11KeyCombo([ctrl C]): %v", err)
+	}
+	if !reflect.DeepEqual(got, []byte{8, 10}) {
+		t.Fatalf("resolveX11KeyCombo([ctrl C]) = %v, want [8 10] without implicit Shift", got)
+	}
+
+	got, err = resolveX11KeyCombo(mapping, []string{"ctrl", "shift", "C"})
+	if err != nil {
+		t.Fatalf("resolveX11KeyCombo([ctrl shift C]): %v", err)
+	}
+	if !reflect.DeepEqual(got, []byte{8, 9, 10}) {
+		t.Fatalf("resolveX11KeyCombo([ctrl shift C]) = %v, want [8 9 10]", got)
+	}
+
+	got, err = resolveX11KeyCombo(mapping, []string{"ctrl", "+"})
+	if err != nil {
+		t.Fatalf("resolveX11KeyCombo([ctrl +]): %v", err)
+	}
+	if !reflect.DeepEqual(got, []byte{9, 8, 11}) {
+		t.Fatalf("resolveX11KeyCombo([ctrl +]) = %v, want [9 8 11]", got)
+	}
+
+	got, err = resolveX11KeyCombo(mapping, []string{"ctrl", " "})
+	if err != nil {
+		t.Fatalf("resolveX11KeyCombo([ctrl space]): %v", err)
+	}
+	if !reflect.DeepEqual(got, []byte{8, 12}) {
+		t.Fatalf("resolveX11KeyCombo([ctrl space]) = %v, want [8 12]", got)
+	}
+
+	if _, err := resolveX11KeyCombo(mapping, nil); err == nil {
+		t.Error("resolveX11KeyCombo(nil) succeeded, want error")
+	}
+	if _, err := resolveX11KeyCombo(mapping, []string{"ctrl", "bogus_key"}); err == nil {
+		t.Error("resolveX11KeyCombo with unknown key succeeded, want error")
+	}
+}
+
+func TestCaptureScreenRejectsPartialCropRegion(t *testing.T) {
+	b := &linuxBackend{}
+	cases := []ScreenCaptureOptions{
+		{RegionW: 200, RegionH: 0},
+		{RegionW: 0, RegionH: 200},
+		{RegionW: -10, RegionH: 200},
+		{RegionW: 200, RegionH: -10},
+		{RegionW: -10, RegionH: -20},
+	}
+	for _, opts := range cases {
+		if _, err := b.CaptureScreen(context.Background(), opts); err == nil {
+			t.Errorf("CaptureScreen(%+v) succeeded, want validation error", opts)
+		}
+	}
+}
+
+func TestListProcessesReturnsNonNilEmptySlice(t *testing.T) {
+	procs, err := New().ListProcesses(context.Background(), "__definitely_no_matching_process_name_9f8e7d__")
+	if err != nil {
+		t.Fatalf("ListProcesses: %v", err)
+	}
+	if procs == nil {
+		t.Fatal("ListProcesses returned nil slice on 0 matches, want non-nil empty slice")
+	}
+	encoded, err := json.Marshal(procs)
+	if err != nil {
+		t.Fatalf("marshal processes: %v", err)
+	}
+	if string(encoded) != "[]" {
+		t.Fatalf("marshaled 0-match processes = %s, want []", string(encoded))
+	}
+}
+
+func TestLinuxMouseButtonAndUnsupportedActionErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want byte
+	}{
+		{"", 1},
+		{"left", 1},
+		{"middle", 2},
+		{"right", 3},
+		{" RIGHT ", 3},
+	} {
+		got, err := linuxMouseButton(tc.name)
+		if err != nil || got != tc.want {
+			t.Errorf("linuxMouseButton(%q) = (%d, %v), want (%d, nil)", tc.name, got, err, tc.want)
+		}
+	}
+	if _, err := linuxMouseButton("bogus_btn"); err == nil || !strings.Contains(err.Error(), "left, right, middle") {
+		t.Errorf("linuxMouseButton(bogus_btn) err = %v, want error listing valid buttons", err)
+	}
+
+	b := &linuxBackend{}
+	ctx := context.Background()
+	for _, req := range []MouseActionRequest{
+		{Action: "click", Button: "bogus_btn"},
+		{Action: "down", Button: "bogus_btn"},
+		{Action: "drag", Button: "bogus_btn"},
+	} {
+		err := b.MouseAction(ctx, req)
+		if err == nil || !strings.Contains(err.Error(), "unsupported mouse button") {
+			t.Errorf("MouseAction(%+v) err = %v, want unsupported mouse button error", req, err)
+		}
+	}
+
+	if err := b.MouseAction(ctx, MouseActionRequest{Action: "bogus"}); err == nil || !strings.Contains(err.Error(), "valid:") || !strings.Contains(err.Error(), "double_click") {
+		t.Errorf("MouseAction(bogus) err = %v, want error listing valid mouse actions", err)
+	}
+	if err := b.KeyboardAction(ctx, KeyboardActionRequest{Action: "bogus"}); err == nil || !strings.Contains(err.Error(), "valid:") || !strings.Contains(err.Error(), "key_combo") {
+		t.Errorf("KeyboardAction(bogus) err = %v, want error listing valid keyboard actions", err)
+	}
+	if _, err := b.ManageWindow(ctx, WindowManageRequest{Handle: 1, Action: "bogus"}); err == nil || !strings.Contains(err.Error(), "valid:") || !strings.Contains(err.Error(), "move_resize") {
+		t.Errorf("ManageWindow(bogus) err = %v, want error listing valid window actions", err)
 	}
 }
 
@@ -250,6 +412,17 @@ func TestX11DisplayEnumerationWhenRequested(t *testing.T) {
 	if capture.MIMEType != "image/jpeg" || config.Width != capture.ImageWidth || config.Height != capture.ImageHeight {
 		t.Fatalf("capture metadata mismatch: mime=%q dimensions=%dx%d metadata=%dx%d",
 			capture.MIMEType, config.Width, config.Height, capture.ImageWidth, capture.ImageHeight)
+	}
+
+	wins, err := New().ListWindows(t.Context(), "__definitely_no_matching_window_title_9f8e7d__")
+	if err != nil {
+		t.Fatalf("ListWindows: %v", err)
+	}
+	if wins == nil {
+		t.Fatal("ListWindows returned nil slice on 0 matches, want non-nil empty slice")
+	}
+	if encoded, err := json.Marshal(wins); err != nil || string(encoded) != "[]" {
+		t.Fatalf("marshaled 0-match windows = %q, err=%v; want []", string(encoded), err)
 	}
 }
 

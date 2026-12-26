@@ -61,9 +61,17 @@ func (b *linuxBackend) ListWindows(ctx context.Context, filter string) ([]Window
 	return result, nil
 }
 
+const validLinuxWindowActions = "focus, minimize, maximize, restore, close, move_resize"
+
 func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest) (*WindowInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "focus", "minimize", "maximize", "restore", "close", "move_resize":
+	default:
+		return nil, fmt.Errorf("unsupported window action %q (valid: %s)", req.Action, validLinuxWindowActions)
 	}
 	conn, screen, err := openX11()
 	if err != nil {
@@ -112,7 +120,6 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 		return nil, fmt.Errorf("read X11 window state: %w", err)
 	}
 
-	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "focus":
 		err = sendWindowMessage(conn, screen.Root, window, atoms.netActiveWindow, []uint32{2, 0, 0, 0, 0})
@@ -144,7 +151,7 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 		err = sendWindowMessage(conn, screen.Root, window, atoms.netMoveResizeWindow,
 			[]uint32{1 | 0xF00 | 0x2000, uint32(int32(req.X)), uint32(int32(req.Y)), uint32(req.Width), uint32(req.Height)})
 	default:
-		return nil, fmt.Errorf("unsupported window action %q", req.Action)
+		return nil, fmt.Errorf("unsupported window action %q (valid: %s)", req.Action, validLinuxWindowActions)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("manage X11 window: %w", err)

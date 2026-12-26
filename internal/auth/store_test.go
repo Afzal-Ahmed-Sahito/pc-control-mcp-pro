@@ -2,10 +2,12 @@ package auth
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,8 +122,15 @@ func TestStoreCorruptFileFails(t *testing.T) {
 	if err := os.WriteFile(statePath, []byte("not valid encrypted or json state"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewStore(statePath); err == nil {
+	_, err := NewStore(statePath)
+	if err == nil {
 		t.Fatal("expected error loading corrupt state file")
+	}
+	if !errors.Is(err, ErrCorruptState) {
+		t.Fatalf("expected ErrCorruptState, got %v", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("%q", statePath)) {
+		t.Fatalf("expected error to include file path %q, got %v", statePath, err)
 	}
 }
 
@@ -262,5 +271,238 @@ func TestStoreReconcileStaticClient(t *testing.T) {
 	}
 	if _, ok := store.GetClient("new-static"); ok {
 		t.Fatal("static client should be removed when config clears it")
+	}
+}
+
+func TestStoreRevokeClient(t *testing.T) {
+	store, _ := NewStore("")
+	now := time.Now().UTC()
+	_ = store.ReconcileStaticClient(&Client{ClientID: "static-c", Source: "static", CreatedAt: now})
+	_ = store.PutClient(&Client{ClientID: "dyn-1", ClientName: "One", Source: "dcr", CreatedAt: now})
+	_ = store.PutClient(&Client{ClientID: "dyn-2", ClientName: "Two", Source: "dcr", CreatedAt: now})
+	_ = store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("a-1"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("r-1"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	)
+	_ = store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("a-2"), ClientID: "dyn-2", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("r-2"), ClientID: "dyn-2", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	)
+	_ = store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("a-s"), ClientID: "static-c", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		nil,
+	)
+
+	// Revoking dyn-1 removes dyn-1 and its tokens, leaving dyn-2 and static-c intact.
+	if err := store.RevokeClient("dyn-1"); err != nil {
+		t.Fatalf("RevokeClient(dyn-1): %v", err)
+	}
+	if _, ok := store.GetClient("dyn-1"); ok {
+		t.Fatal("dyn-1 should be removed")
+	}
+	if _, ok := store.GetAccessToken("a-1"); ok {
+		t.Fatal("dyn-1 access token should be removed")
+	}
+	if _, ok := store.GetRefreshToken("r-1"); ok {
+		t.Fatal("dyn-1 refresh token should be removed")
+	}
+	if _, ok := store.GetClient("dyn-2"); !ok {
+		t.Fatal("dyn-2 should remain registered")
+	}
+	if _, ok := store.GetAccessToken("a-2"); !ok {
+		t.Fatal("dyn-2 access token should remain")
+	}
+
+	// Revoking static client clears its tokens but preserves registration.
+	if err := store.RevokeClient("static-c"); err != nil {
+		t.Fatalf("RevokeClient(static-c): %v", err)
+	}
+	if _, ok := store.GetClient("static-c"); !ok {
+		t.Fatal("static-c registration should be preserved")
+	}
+	if _, ok := store.GetAccessToken("a-s"); ok {
+		t.Fatal("static-c access token should be cleared")
+	}
+
+	// Revoking missing or empty client ID returns ErrClientNotFound.
+	if err := store.RevokeClient("missing"); !errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("RevokeClient(missing) = %v, want ErrClientNotFound", err)
+	}
+	if err := store.RevokeClient(""); !errors.Is(err, ErrClientNotFound) {
+		t.Fatalf("RevokeClient('') = %v, want ErrClientNotFound", err)
+	}
+}
+
+func TestStoreRotateRefreshTokenAtomicAndRollback(t *testing.T) {
+	store, _ := NewStore("")
+	now := time.Now().UTC()
+	if err := store.PutClient(&Client{
+		ClientID:                "pub-1",
+		ClientName:              "Public",
+		TokenEndpointAuthMethod: "none",
+		Source:                  "dcr",
+		CreatedAt:               now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("acc-0"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("ref-0"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	saveCount := 0
+	injectedErr := errors.New("simulated disk full")
+	store.saveHook = func() error {
+		saveCount++
+		return injectedErr
+	}
+
+	// Failed save must roll back so ref-0 remains valid and acc-1/ref-1 are NOT in memory.
+	err := store.RotateRefreshToken(
+		"ref-0",
+		&TokenRecord{TokenHash: hashSecret("acc-1"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("ref-1"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	)
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("RotateRefreshToken error = %v, want %v", err, injectedErr)
+	}
+	if saveCount != 1 {
+		t.Fatalf("expected 1 save attempt, got %d", saveCount)
+	}
+	if _, ok := store.GetRefreshToken("ref-0"); !ok {
+		t.Fatal("old refresh token ref-0 was lost after save failure")
+	}
+	if _, ok := store.GetAccessToken("acc-1"); ok {
+		t.Fatal("new access token acc-1 leaked into memory after save failure")
+	}
+	if _, ok := store.GetRefreshToken("ref-1"); ok {
+		t.Fatal("new refresh token ref-1 leaked into memory after save failure")
+	}
+
+	// Succeeding rotation performs exactly ONE save and atomically swaps refresh tokens.
+	saveCount = 0
+	store.saveHook = func() error {
+		saveCount++
+		return nil
+	}
+	if err := store.RotateRefreshToken(
+		"ref-0",
+		&TokenRecord{TokenHash: hashSecret("acc-1"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("ref-1"), ClientID: "pub-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	); err != nil {
+		t.Fatalf("RotateRefreshToken success: %v", err)
+	}
+	if saveCount != 1 {
+		t.Fatalf("expected single atomic saveLocked call, got %d", saveCount)
+	}
+	if _, ok := store.GetRefreshToken("ref-0"); ok {
+		t.Fatal("old refresh token ref-0 should have been deleted")
+	}
+	if _, ok := store.GetAccessToken("acc-1"); !ok {
+		t.Fatal("new access token acc-1 missing")
+	}
+	if _, ok := store.GetRefreshToken("ref-1"); !ok {
+		t.Fatal("new refresh token ref-1 missing")
+	}
+}
+
+func TestStoreAllMutatorsRollbackOnSaveFailure(t *testing.T) {
+	store, _ := NewStore("")
+	now := time.Now().UTC()
+	if err := store.ReconcileStaticClient(&Client{
+		ClientID:                "static-1",
+		ClientSecretHash:        hashSecret("sec"),
+		TokenEndpointAuthMethod: "client_secret_post",
+		Source:                  "static",
+		CreatedAt:               now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutClient(&Client{
+		ClientID:                "dyn-1",
+		ClientSecretHash:        hashSecret("dyn-sec"),
+		TokenEndpointAuthMethod: "client_secret_post",
+		Source:                  "dcr",
+		CreatedAt:               now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("acc-init"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("ref-init"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	diskErr := errors.New("disk I/O failure")
+	store.saveHook = func() error { return diskErr }
+
+	// 1. ReconcileStaticClient rollback
+	if err := store.ReconcileStaticClient(nil); !errors.Is(err, diskErr) {
+		t.Fatalf("ReconcileStaticClient = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetClient("static-1"); !ok {
+		t.Fatal("ReconcileStaticClient did not roll back deleted static client")
+	}
+
+	// 2. PutClient rollback
+	if err := store.PutClient(&Client{ClientID: "dyn-new", Source: "dcr", CreatedAt: now}); !errors.Is(err, diskErr) {
+		t.Fatalf("PutClient = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetClient("dyn-new"); ok {
+		t.Fatal("PutClient did not roll back inserted client")
+	}
+
+	// 3. PutTokens rollback
+	if err := store.PutTokens(
+		&TokenRecord{TokenHash: hashSecret("acc-bad"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		nil,
+	); !errors.Is(err, diskErr) {
+		t.Fatalf("PutTokens = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetAccessToken("acc-bad"); ok {
+		t.Fatal("PutTokens did not roll back inserted access token")
+	}
+
+	// 4. RefreshTokens rollback
+	if err := store.RefreshTokens(
+		"ref-init",
+		&TokenRecord{TokenHash: hashSecret("acc-ref-bad"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(time.Hour)},
+		&TokenRecord{TokenHash: hashSecret("ref-init"), ClientID: "dyn-1", IssuedAt: now, ExpiresAt: now.Add(2 * time.Hour)},
+	); !errors.Is(err, diskErr) {
+		t.Fatalf("RefreshTokens = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetAccessToken("acc-ref-bad"); ok {
+		t.Fatal("RefreshTokens did not roll back inserted access token")
+	}
+
+	// 5. RevokeToken rollback
+	if err := store.RevokeToken("acc-init"); !errors.Is(err, diskErr) {
+		t.Fatalf("RevokeToken = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetAccessToken("acc-init"); !ok {
+		t.Fatal("RevokeToken did not roll back deleted access token")
+	}
+
+	// 6. RevokeClient rollback
+	if err := store.RevokeClient("dyn-1"); !errors.Is(err, diskErr) {
+		t.Fatalf("RevokeClient = %v, want %v", err, diskErr)
+	}
+	if _, ok := store.GetClient("dyn-1"); !ok {
+		t.Fatal("RevokeClient did not roll back deleted client")
+	}
+	if _, ok := store.GetRefreshToken("ref-init"); !ok {
+		t.Fatal("RevokeClient did not roll back deleted refresh token")
+	}
+
+	// 7. RevokeAll rollback
+	if err := store.RevokeAll(); !errors.Is(err, diskErr) {
+		t.Fatalf("RevokeAll = %v, want %v", err, diskErr)
+	}
+	c, a, r := store.Stats()
+	if c != 2 || a != 1 || r != 1 {
+		t.Fatalf("RevokeAll did not roll back state: Stats() = (%d,%d,%d), want (2,1,1)", c, a, r)
 	}
 }

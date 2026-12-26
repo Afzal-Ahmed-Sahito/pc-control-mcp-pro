@@ -327,7 +327,7 @@ func listProcessesNT(filterLower string) ([]ProcessInfo, error) {
 	}
 
 	minStruct := unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{})
-	var out []ProcessInfo
+	out := make([]ProcessInfo, 0)
 	offset := uintptr(0)
 	for offset+minStruct <= uintptr(len(buf)) {
 		spi := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buf[offset]))
@@ -370,7 +370,7 @@ func listProcessesToolhelp(filterLower string) ([]ProcessInfo, error) {
 		return nil, fmt.Errorf("Process32First: %w", err)
 	}
 
-	var out []ProcessInfo
+	out := make([]ProcessInfo, 0)
 	for {
 		name := windows.UTF16ToString(entry.ExeFile[:])
 		if filterLower == "" || strings.Contains(strings.ToLower(name), filterLower) {

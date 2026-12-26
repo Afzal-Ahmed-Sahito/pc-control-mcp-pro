@@ -27,9 +27,15 @@ var (
 )
 
 const (
-	defaultAuditMaxBytes = 10 * 1024 * 1024 // 10 MB before rotating audit.jsonl -> audit.jsonl.1
-	defaultAuditArgsCap  = 512
+	defaultAuditMaxBytes      = 10 * 1024 * 1024 // 10 MB before rotating audit.jsonl -> audit.jsonl.1
+	defaultAuditArgsCap       = 512
+	defaultAuditRetryBackoff  = 5 * time.Second
 )
+
+type balancedRule struct {
+	desc string
+	rx   *regexp.Regexp
+}
 
 // AuditEvent captures a single tool invocation for structured logging and UI inspection.
 type AuditEvent struct {
@@ -52,34 +58,38 @@ type Engine struct {
 	allowedUNC     []string
 	deniedPaths    []string
 	protectedPaths []string
-	balancedDeny   []*regexp.Regexp
+	balancedDeny   []balancedRule
 
 	rateMu      sync.Mutex
 	rateTokens  float64
 	rateLastRef time.Time
 
-	auditMu       sync.Mutex
-	hasAuditFile  bool
-	auditFile     *os.File
-	auditPath     string
-	auditSize     int64
-	auditMaxBytes int64
-	recent        []AuditEvent
-	recentHead    int
-	recentCount   int
-	recentCap     int
+	auditMu           sync.Mutex
+	hasAuditFile      bool
+	auditFile         *os.File
+	auditPath         string
+	auditSize         int64
+	auditMaxBytes     int64
+	auditRetryAfter   time.Time
+	auditRetryBackoff time.Duration
+	auditWarned       bool
+	recent            []AuditEvent
+	recentHead        int
+	recentCount       int
+	recentCap         int
 }
 
 // New creates a new policy engine and opens the JSONL audit log (if configured).
 func New(cfg config.PolicyConfig) (*Engine, error) {
 	e := &Engine{
-		cfg:           cfg,
-		disabledTools: make(map[string]struct{}, len(cfg.DisabledTools)),
-		recentCap:     200,
-		recent:        make([]AuditEvent, 200),
-		auditMaxBytes: defaultAuditMaxBytes,
-		rateTokens:    float64(cfg.RateLimitPerMin),
-		rateLastRef:   time.Now(),
+		cfg:               cfg,
+		disabledTools:     make(map[string]struct{}, len(cfg.DisabledTools)),
+		recentCap:         200,
+		recent:            make([]AuditEvent, 200),
+		auditMaxBytes:     defaultAuditMaxBytes,
+		auditRetryBackoff: defaultAuditRetryBackoff,
+		rateTokens:        float64(cfg.RateLimitPerMin),
+		rateLastRef:       time.Now(),
 	}
 
 	for _, t := range cfg.DisabledTools {
@@ -104,17 +114,17 @@ func New(cfg config.PolicyConfig) (*Engine, error) {
 	}
 
 	if cfg.Profile == config.ProfileBalanced {
-		e.balancedDeny = []*regexp.Regexp{
-			regexp.MustCompile(`(?i)\bformat(\.com|\.exe)?\s+([^&|;]*\s)?[a-z]:`),
-			regexp.MustCompile(`(?i)\bdiskpart(\.exe)?\b`),
-			regexp.MustCompile(`(?i)\bbcdedit(\.exe)?\b`),
-			regexp.MustCompile(`(?i)\breg(\.exe)?\s+delete\s+["']?hklm\\`),
-			regexp.MustCompile(`(?i)\brm\s+([^&|;]*\s)?(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r)\s+["']?/(?:\*|\s|$|--)`),
-			regexp.MustCompile(`(?i)\b(remove-item|ri|del|erase)\b.*(-r(ec(urse)?)?|/s).*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%)`),
-			regexp.MustCompile(`(?i)\b(remove-item|ri|del|erase)\b.*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%).*(-r(ec(urse)?)?|/s)`),
-			regexp.MustCompile(`(?i)\b(rd|rmdir)(\.exe)?\b.*(/s|-r).*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%)`),
-			regexp.MustCompile(`(?i)\b(rd|rmdir)(\.exe)?\b.*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%).*(/s|-r)`),
-			regexp.MustCompile(`(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|$)`),
+		e.balancedDeny = []balancedRule{
+			{desc: "disk formatting command", rx: regexp.MustCompile(`(?i)\bformat(\.com|\.exe)?\s+([^&|;]*\s)?[a-z]:`)},
+			{desc: "diskpart partition modification", rx: regexp.MustCompile(`(?i)\bdiskpart(\.exe)?\b`)},
+			{desc: "boot configuration modification (bcdedit)", rx: regexp.MustCompile(`(?i)\bbcdedit(\.exe)?\b`)},
+			{desc: "HKLM registry deletion", rx: regexp.MustCompile(`(?i)\breg(\.exe)?\s+delete\s+["']?hklm\\`)},
+			{desc: "recursive root filesystem deletion", rx: regexp.MustCompile(`(?i)\brm\s+([^&|;]*\s)?(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r)\s+["']?/(?:\*|\s|$|--)`)},
+			{desc: "recursive deletion targeting Windows or Program Files", rx: regexp.MustCompile(`(?i)\b(remove-item|ri|del|erase)\b.*(-r(ec(urse)?)?|/s).*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%)`)},
+			{desc: "recursive deletion targeting Windows or Program Files", rx: regexp.MustCompile(`(?i)\b(remove-item|ri|del|erase)\b.*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%).*(-r(ec(urse)?)?|/s)`)},
+			{desc: "recursive directory removal targeting Windows or Program Files", rx: regexp.MustCompile(`(?i)\b(rd|rmdir)(\.exe)?\b.*(/s|-r).*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%)`)},
+			{desc: "recursive directory removal targeting Windows or Program Files", rx: regexp.MustCompile(`(?i)\b(rd|rmdir)(\.exe)?\b.*["']?(c:[\\/]windows|c:[\\/]program files|\$env:windir|%windir%).*(/s|-r)`)},
+			{desc: "encoded PowerShell command (-EncodedCommand)", rx: regexp.MustCompile(`(?i)\b(powershell|pwsh)(\.exe)?\b.*\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|$)`)},
 		}
 		e.protectedPaths = buildBalancedProtectedPaths()
 	}
@@ -186,6 +196,7 @@ func buildBalancedProtectedPaths() []string {
 func (e *Engine) Close() error {
 	e.auditMu.Lock()
 	defer e.auditMu.Unlock()
+	e.hasAuditFile = false
 	if e.auditFile != nil {
 		err := e.auditFile.Close()
 		e.auditFile = nil
@@ -230,8 +241,10 @@ func (e *Engine) ToolAllowed(toolName string, readOnly bool) bool {
 	return true
 }
 
-// CheckTool verifies kill-switch, profile permissions, disabled list, and rate limit.
-func (e *Engine) CheckTool(toolName string, readOnly bool) error {
+// CheckToolNoRateLimit verifies kill-switch, profile permissions, and disabled list
+// without consuming a rate-limit token. Used by batch wrappers whose subcalls each
+// consume their own rate-limit token.
+func (e *Engine) CheckToolNoRateLimit(toolName string, readOnly bool) error {
 	if e.paused.Load() {
 		return ErrPaused
 	}
@@ -240,6 +253,14 @@ func (e *Engine) CheckTool(toolName string, readOnly bool) error {
 	}
 	if e.cfg.Profile == config.ProfileReadOnly && !readOnly {
 		return fmt.Errorf("%w: %s requires write/exec permissions (current profile: readonly)", ErrToolDenied, toolName)
+	}
+	return nil
+}
+
+// CheckTool verifies kill-switch, profile permissions, disabled list, and rate limit.
+func (e *Engine) CheckTool(toolName string, readOnly bool) error {
+	if err := e.CheckToolNoRateLimit(toolName, readOnly); err != nil {
+		return err
 	}
 	if !e.allowRate() {
 		return ErrRateLimited
@@ -277,6 +298,12 @@ func (e *Engine) CheckPathTree(target string, write bool) error {
 	return nil
 }
 
+func (e *Engine) needsPathResolution(write bool) bool {
+	return len(e.deniedPaths) > 0 ||
+		len(e.allowedPaths) > 0 ||
+		(write && len(e.protectedPaths) > 0)
+}
+
 func (e *Engine) checkPathResolved(target string, write bool, forceResolve bool) (string, error) {
 	if e.paused.Load() {
 		return "", ErrPaused
@@ -299,12 +326,7 @@ func (e *Engine) checkPathResolved(target string, write bool, forceResolve bool)
 		}
 	}
 
-	needPolicyCheck := forceResolve ||
-		len(e.deniedPaths) > 0 ||
-		len(e.allowedPaths) > 0 ||
-		(write && len(e.protectedPaths) > 0)
-
-	if !needPolicyCheck {
+	if !forceResolve && !e.needsPathResolution(write) {
 		return canonicalCase(cleaned), nil
 	}
 
@@ -314,14 +336,21 @@ func (e *Engine) checkPathResolved(target string, write bool, forceResolve bool)
 	}
 	norm = canonicalCase(norm)
 
+	if err := e.checkResolvedPolicy(target, norm, write); err != nil {
+		return "", err
+	}
+	return norm, nil
+}
+
+func (e *Engine) checkResolvedPolicy(target, norm string, write bool) error {
 	// Re-check UNC after symlink/junction resolution in case a local symlink/junction targets UNC.
 	if runtime.GOOS == "windows" && isUNCPath(norm) && !e.matchesAllowedUNC(norm) {
-		return "", fmt.Errorf("%w: UNC path %s is not in allowed_paths", ErrPathDenied, target)
+		return fmt.Errorf("%w: UNC path %s is not in allowed_paths", ErrPathDenied, target)
 	}
 
 	for _, denied := range e.deniedPaths {
 		if pathHasPrefix(norm, denied) {
-			return "", fmt.Errorf("%w: %s is in denied_paths", ErrPathDenied, target)
+			return fmt.Errorf("%w: %s is in denied_paths", ErrPathDenied, target)
 		}
 	}
 	if len(e.allowedPaths) > 0 {
@@ -333,17 +362,98 @@ func (e *Engine) checkPathResolved(target string, write bool, forceResolve bool)
 			}
 		}
 		if !ok {
-			return "", fmt.Errorf("%w: %s is outside allowed_paths", ErrPathDenied, target)
+			return fmt.Errorf("%w: %s is outside allowed_paths", ErrPathDenied, target)
 		}
 	}
 	if write && len(e.protectedPaths) > 0 {
 		for _, protected := range e.protectedPaths {
 			if pathHasPrefix(norm, protected) {
-				return "", fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, protected)
+				return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, protected)
 			}
 		}
 	}
-	return norm, nil
+	return nil
+}
+
+// PathWalkChecker caches canonical directory resolutions during a single directory walk
+// (such as fs_list or fs_search) so non-symlink regular files reuse their parent
+// directory's EvalSymlinks result while preserving full path policy checks.
+type PathWalkChecker struct {
+	eng          *Engine
+	write        bool
+	resolvedDirs map[string]string // canonical cleaned dir path -> canonical resolved dir path
+}
+
+// NewPathWalkChecker creates a per-walk path checker for directory traversals.
+func (e *Engine) NewPathWalkChecker(write bool) *PathWalkChecker {
+	return &PathWalkChecker{
+		eng:          e,
+		write:        write,
+		resolvedDirs: make(map[string]string, 16),
+	}
+}
+
+// CheckDir validates a directory path (including full symlink resolution when policy rules
+// are active) and caches its canonical resolved path for child regular-file checks.
+func (w *PathWalkChecker) CheckDir(dir string) error {
+	if w == nil || w.eng == nil {
+		return nil
+	}
+	cleaned, _, err := cleanAndValidatePath(dir)
+	if err != nil {
+		return fmt.Errorf("invalid path %q: %w", dir, err)
+	}
+	norm, err := w.eng.checkPathResolved(dir, w.write, false)
+	if err != nil {
+		return err
+	}
+	w.resolvedDirs[canonicalCase(cleaned)] = norm
+	return nil
+}
+
+// CheckEntry validates a walked entry p. When isDir is false and isRegularNonSymlink is true,
+// and the parent directory was already validated via CheckDir, it reuses the cached canonical
+// parent path instead of calling filepath.EvalSymlinks per file.
+func (w *PathWalkChecker) CheckEntry(p string, isDir bool, isRegularNonSymlink bool) error {
+	if w == nil || w.eng == nil {
+		return nil
+	}
+	if isDir {
+		return w.CheckDir(p)
+	}
+	if !isRegularNonSymlink {
+		return w.eng.CheckPath(p, w.write)
+	}
+	if w.eng.paused.Load() {
+		return ErrPaused
+	}
+	if w.write && w.eng.cfg.Profile == config.ProfileReadOnly {
+		return fmt.Errorf("%w: write denied in readonly profile", ErrPathDenied)
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("invalid path %q: contains NUL byte", p)
+	}
+
+	parentDir := filepath.Dir(p)
+	base := filepath.Base(p)
+	if base == "" || base == "." || base == ".." {
+		return w.eng.CheckPath(p, w.write)
+	}
+	if runtime.GOOS == "windows" {
+		if err := validateWindowsSegment(p, base); err != nil {
+			return fmt.Errorf("invalid path %q: %w", p, err)
+		}
+	}
+
+	resolvedParent, ok := w.resolvedDirs[canonicalCase(filepath.Clean(parentDir))]
+	if !ok {
+		return w.eng.CheckPath(p, w.write)
+	}
+	if !w.eng.needsPathResolution(w.write) {
+		return nil
+	}
+	norm := filepath.Join(resolvedParent, canonicalCase(base))
+	return w.eng.checkResolvedPolicy(p, norm, w.write)
 }
 
 func (e *Engine) matchesAllowedUNC(lowerPath string) bool {
@@ -363,9 +473,9 @@ func (e *Engine) CheckCommand(cmd string) error {
 	if e.cfg.Profile == config.ProfileReadOnly {
 		return fmt.Errorf("%w: shell execution disabled in readonly profile", ErrToolDenied)
 	}
-	for _, rx := range e.balancedDeny {
-		if rx.MatchString(cmd) {
-			return fmt.Errorf("%w: matched safety rule %q", ErrCmdDenied, rx.String())
+	for _, rule := range e.balancedDeny {
+		if rule.rx.MatchString(cmd) {
+			return fmt.Errorf("%w: %s", ErrCmdDenied, rule.desc)
 		}
 	}
 	return nil
@@ -426,19 +536,63 @@ func (e *Engine) RecordAudit(ev AuditEvent) {
 		}
 	}
 
-	if e.auditFile != nil && len(line) > 0 {
-		if e.auditMaxBytes > 0 && e.auditSize+int64(len(line)) > e.auditMaxBytes {
-			e.rotateAuditLocked()
+	if e.hasAuditFile && len(line) > 0 {
+		now := time.Now()
+		if e.auditFile == nil && !now.Before(e.auditRetryAfter) {
+			e.reopenAuditLocked(now)
 		}
 		if e.auditFile != nil {
-			if n, err := e.auditFile.Write(line); err == nil {
-				e.auditSize += int64(n)
+			if e.auditMaxBytes > 0 && e.auditSize+int64(len(line)) > e.auditMaxBytes && !now.Before(e.auditRetryAfter) {
+				e.rotateAuditLocked(now)
+			}
+			if e.auditFile != nil {
+				if n, err := e.auditFile.Write(line); err == nil {
+					e.auditSize += int64(n)
+				} else {
+					_ = e.auditFile.Close()
+					e.auditFile = nil
+					e.auditRetryAfter = now.Add(e.auditBackoffLocked())
+					e.warnAuditOnceLocked("write audit log %q failed: %v", e.auditPath, err)
+				}
 			}
 		}
 	}
 }
 
-func (e *Engine) rotateAuditLocked() {
+func (e *Engine) auditBackoffLocked() time.Duration {
+	if e.auditRetryBackoff > 0 {
+		return e.auditRetryBackoff
+	}
+	return defaultAuditRetryBackoff
+}
+
+func (e *Engine) warnAuditOnceLocked(format string, args ...any) {
+	if e.auditWarned {
+		return
+	}
+	e.auditWarned = true
+	fmt.Fprintf(os.Stderr, "[policy] "+format+"\n", args...)
+}
+
+func (e *Engine) reopenAuditLocked(now time.Time) {
+	if e.auditPath == "" {
+		return
+	}
+	f, err := os.OpenFile(e.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		e.auditRetryAfter = now.Add(e.auditBackoffLocked())
+		e.warnAuditOnceLocked("reopen audit log %q failed (will retry): %v", e.auditPath, err)
+		return
+	}
+	e.auditFile = f
+	if info, statErr := f.Stat(); statErr == nil {
+		e.auditSize = info.Size()
+	}
+	e.auditWarned = false
+	e.auditRetryAfter = time.Time{}
+}
+
+func (e *Engine) rotateAuditLocked(now time.Time) {
 	if e.auditFile == nil || e.auditPath == "" {
 		return
 	}
@@ -447,13 +601,31 @@ func (e *Engine) rotateAuditLocked() {
 
 	backup := e.auditPath + ".1"
 	_ = os.Remove(backup)
-	_ = os.Rename(e.auditPath, backup)
-
-	f, err := os.OpenFile(e.auditPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err == nil {
-		e.auditFile = f
-		e.auditSize = 0
+	if renameErr := os.Rename(e.auditPath, backup); renameErr != nil {
+		// Never truncate audit.jsonl if rename failed (e.g. an external reader holds
+		// the file open on Windows). Reopen in append mode and retry rotation later.
+		e.auditRetryAfter = now.Add(e.auditBackoffLocked())
+		e.warnAuditOnceLocked("rotate audit log %q failed (appending until unlocked): %v", e.auditPath, renameErr)
+		f, openErr := os.OpenFile(e.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if openErr == nil {
+			e.auditFile = f
+			if info, statErr := f.Stat(); statErr == nil {
+				e.auditSize = info.Size()
+			}
+		}
+		return
 	}
+
+	f, err := os.OpenFile(e.auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		e.auditRetryAfter = now.Add(e.auditBackoffLocked())
+		e.warnAuditOnceLocked("open new audit log %q after rotation failed: %v", e.auditPath, err)
+		return
+	}
+	e.auditFile = f
+	e.auditSize = 0
+	e.auditWarned = false
+	e.auditRetryAfter = time.Time{}
 }
 
 // RecentAudit returns up to n most recent audit events (newest last).
@@ -500,13 +672,15 @@ func cleanAndValidatePath(p string) (cleaned string, isUNC bool, err error) {
 		return "", false, fmt.Errorf("path %q contains NUL byte", p)
 	}
 	if runtime.GOOS == "windows" {
-		trimmed := strings.TrimSpace(p)
-		slashNorm := strings.ReplaceAll(trimmed, "/", `\`)
-		if strings.HasPrefix(slashNorm, `\\.\`) {
+		// Validate trailing spaces/dots on the raw untrimmed path BEFORE any TrimSpace,
+		// because Win32 strips trailing dots/spaces on open.
+		slashRaw := strings.ReplaceAll(p, "/", `\`)
+		slashTrimLeft := strings.TrimLeft(slashRaw, " \t\r\n")
+		if strings.HasPrefix(slashTrimLeft, `\\.\`) {
 			return "", false, fmt.Errorf("Windows device path %q is not allowed", p)
 		}
-		if strings.HasPrefix(slashNorm, `\\?\`) {
-			rest := slashNorm[4:]
+		if strings.HasPrefix(slashTrimLeft, `\\?\`) {
+			rest := slashTrimLeft[4:]
 			switch {
 			case len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`):
 				p = `\\` + rest[4:]
@@ -515,10 +689,10 @@ func cleanAndValidatePath(p string) (cleaned string, isUNC bool, err error) {
 			default:
 				return "", false, fmt.Errorf("Windows namespace path %q is not allowed", p)
 			}
-			slashNorm = strings.ReplaceAll(strings.TrimSpace(p), "/", `\`)
+			slashRaw = strings.ReplaceAll(p, "/", `\`)
 		}
 
-		if err := validateWindowsPathSyntax(p, slashNorm); err != nil {
+		if err := validateWindowsPathSyntax(p, slashRaw); err != nil {
 			return "", false, err
 		}
 	}
@@ -531,6 +705,23 @@ func cleanAndValidatePath(p string) (cleaned string, isUNC bool, err error) {
 		isUNC = isUNCPath(abs)
 	}
 	return abs, isUNC, nil
+}
+
+func validateWindowsSegment(orig, seg string) error {
+	if seg == "" || seg == "." || seg == ".." {
+		return nil
+	}
+	if strings.ContainsRune(seg, ':') {
+		return fmt.Errorf("Windows alternate data stream path %q is not allowed", orig)
+	}
+	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return fmt.Errorf("Windows path segment with trailing dot or space in %q is not allowed", orig)
+	}
+	base, _, _ := strings.Cut(seg, ".")
+	if isWindowsReservedDevice(base) {
+		return fmt.Errorf("Windows reserved device name %q in %q is not allowed", base, orig)
+	}
+	return nil
 }
 
 func validateWindowsPathSyntax(orig, slashNorm string) error {
@@ -560,15 +751,8 @@ func validateWindowsPathSyntax(orig, slashNorm string) error {
 		}
 	}
 	for _, seg := range strings.Split(body, `\`) {
-		if seg == "" || seg == "." || seg == ".." {
-			continue
-		}
-		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
-			return fmt.Errorf("Windows path segment with trailing dot or space in %q is not allowed", orig)
-		}
-		base, _, _ := strings.Cut(seg, ".")
-		if isWindowsReservedDevice(base) {
-			return fmt.Errorf("Windows reserved device name %q in %q is not allowed", base, orig)
+		if err := validateWindowsSegment(orig, seg); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -604,7 +788,7 @@ func resolvePathSymlinks(abs string) (string, error) {
 	current := abs
 	var missing []string
 	for {
-		resolved, resolveErr := filepath.EvalSymlinks(current)
+		resolved, resolveErr := resolveExistingPath(current)
 		if resolveErr == nil {
 			abs = resolved
 			for i := len(missing) - 1; i >= 0; i-- {

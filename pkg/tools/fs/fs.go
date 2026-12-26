@@ -29,8 +29,20 @@ const (
 	maxBase64ReadBytes     = 2 * 1024 * 1024
 	maxEditFileBytes       = 16 * 1024 * 1024
 	maxTotalLinesCountSize = 2 * 1024 * 1024
+	maxSearchFileBytes     = 4 * 1024 * 1024
 	defaultMaxOutputBytes  = 32768
 )
+
+func normalizeEncoding(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "utf8", "utf-8":
+		return "utf8", nil
+	case "base64":
+		return "base64", nil
+	default:
+		return "", fmt.Errorf("unsupported encoding %q: must be utf8, utf-8, or base64", raw)
+	}
+}
 
 // Register adds all filesystem tools to the MCP server.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
@@ -79,6 +91,9 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 		Name:        "fs_read",
 		Title:       "Read File",
 		Description: "Read a text file with line numbers and optional line range, view an image file (.png/.jpg/.webp/.gif) directly as visual ImageContent, or read a binary file as base64.",
+		InputSchema: tools.InputSchemaWithEnums[fsReadInput](map[string][]any{
+			"encoding": {"utf8", "utf-8", "base64"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
@@ -87,6 +102,10 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 		var out fsReadOutput
 		if strings.TrimSpace(in.Path) == "" {
 			return nil, errors.New("path is required")
+		}
+		enc, err := normalizeEncoding(in.Encoding)
+		if err != nil {
+			return nil, err
 		}
 		if err := deps.Policy.CheckPath(in.Path, false); err != nil {
 			return nil, err
@@ -117,7 +136,7 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 		out.SizeBytes = info.Size()
 
 		// Return local images natively as MCP ImageContent so Gemini can directly view them.
-		if mime := imageMIMEType(absPath); mime != "" && !strings.EqualFold(in.Encoding, "base64") {
+		if mime := imageMIMEType(absPath); mime != "" && enc != "base64" {
 			if info.Size() > maxImageReadBytes {
 				return nil, fmt.Errorf("image is %d bytes (exceeds 4MB image read limit)", info.Size())
 			}
@@ -138,7 +157,7 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 			}, nil
 		}
 
-		if strings.EqualFold(in.Encoding, "base64") {
+		if enc == "base64" {
 			if info.Size() > maxBase64ReadBytes {
 				return nil, fmt.Errorf("file is %d bytes (exceeds 2MB base64 read limit)", info.Size())
 			}
@@ -211,20 +230,24 @@ func registerRead(srv *mcp.Server, deps tools.Dependencies) {
 				break
 			}
 
-			if hasMore {
-				line = policy.TruncateUTF8(line, maxBytes)
-				out.Truncated = true
-			}
-
-			formatted := fmt.Sprintf("%d: %s\n", lineNo, line)
-			if sb.Len()+len(formatted) > maxBytes {
+			prefix := fmt.Sprintf("%d: ", lineNo)
+			remaining := maxBytes - sb.Len() - len(prefix) - 1 // reserve prefix + trailing '\n'
+			if remaining <= 0 {
 				out.Truncated = true
 				if readErr == io.EOF {
 					reachedEOF = true
 				}
 				break
 			}
-			sb.WriteString(formatted)
+			if hasMore || len(line) > remaining {
+				line = policy.TruncateUTF8(line, remaining)
+				out.Truncated = true
+				hasMore = true
+			}
+
+			sb.WriteString(prefix)
+			sb.WriteString(line)
+			sb.WriteByte('\n')
 			lastIncluded = lineNo
 
 			if hasMore {
@@ -351,6 +374,9 @@ func registerWrite(srv *mcp.Server, deps tools.Dependencies) {
 		Name:        "fs_write",
 		Title:       "Write File",
 		Description: "Create, overwrite, or append to a file on the host computer. Parent directories are created automatically.",
+		InputSchema: tools.InputSchemaWithEnums[fsWriteInput](map[string][]any{
+			"encoding": {"utf8", "utf-8", "base64"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
@@ -361,6 +387,10 @@ func registerWrite(srv *mcp.Server, deps tools.Dependencies) {
 		if strings.TrimSpace(in.Path) == "" {
 			return out, errors.New("path is required")
 		}
+		enc, err := normalizeEncoding(in.Encoding)
+		if err != nil {
+			return out, err
+		}
 		if err := deps.Policy.CheckPath(in.Path, true); err != nil {
 			return out, err
 		}
@@ -369,7 +399,7 @@ func registerWrite(srv *mcp.Server, deps tools.Dependencies) {
 			return out, err
 		}
 		var data []byte
-		if strings.EqualFold(in.Encoding, "base64") {
+		if enc == "base64" {
 			data, err = base64.StdEncoding.DecodeString(in.Content)
 			if err != nil {
 				return out, fmt.Errorf("invalid base64 content: %w", err)
@@ -527,7 +557,7 @@ func registerEdit(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type fsListInput struct {
-	Path          string `json:"path" jsonschema:"Directory path to list"`
+	Path          string `json:"path,omitempty" jsonschema:"Directory path to list (default: current working directory)"`
 	Depth         int    `json:"depth,omitempty" jsonschema:"Maximum recursion depth (default 1, max 5)"`
 	IncludeHidden bool   `json:"include_hidden,omitempty" jsonschema:"Include dot-prefixed hidden files/folders"`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum entries to return (default 200, max 1000)"`
@@ -593,6 +623,11 @@ func registerList(srv *mcp.Server, deps tools.Dependencies) {
 			limit = 1000
 		}
 
+		walker := deps.Policy.NewPathWalkChecker(false)
+		if err := walker.CheckDir(root); err != nil {
+			return out, err
+		}
+
 		errStop := errors.New("limit reached")
 		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -619,7 +654,8 @@ func registerList(srv *mcp.Server, deps tools.Dependencies) {
 				}
 				return nil
 			}
-			if err := deps.Policy.CheckPath(p, false); err != nil {
+			isRegularNonSymlink := d.Type().IsRegular() && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0
+			if err := walker.CheckEntry(p, d.IsDir(), isRegularNonSymlink); err != nil {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -675,7 +711,7 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "fs_search",
 		Title:       "Search Files",
-		Description: "Search for files by filename glob and/or regex content pattern under a directory.",
+		Description: "Search for files by filename glob and/or regex content pattern under a directory. Skips .git, node_modules, .venv, and vendor directories, binary files, and files larger than 4 MB during content search.",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
@@ -723,11 +759,17 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 		}
 		out.Matches = make([]searchMatch, 0)
 
+		walker := deps.Policy.NewPathWalkChecker(false)
+		if err := walker.CheckDir(root); err != nil {
+			return out, err
+		}
+
 		skipDirs := map[string]bool{".git": true, "node_modules": true, ".venv": true, "vendor": true}
 		errStop := errors.New("limit reached")
 
-		// Reuse one scanner buffer and binary-sniff buffer across all files to avoid GC churn.
-		scanBuf := make([]byte, 32*1024)
+		// Reuse one buffered reader, long-line scratch slice, and binary-sniff buffer across all files.
+		br := bufio.NewReaderSize(nil, 32*1024)
+		var lineScratch []byte
 		var sniffBuf [512]byte
 
 		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -742,7 +784,7 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 					return filepath.SkipDir
 				}
 				if p != root {
-					if err := deps.Policy.CheckPath(p, false); err != nil {
+					if err := walker.CheckDir(p); err != nil {
 						return filepath.SkipDir
 					}
 				}
@@ -756,7 +798,8 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 					return nil
 				}
 			}
-			if err := deps.Policy.CheckPath(p, false); err != nil {
+			isRegularNonSymlink := d.Type().IsRegular() && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0
+			if err := walker.CheckEntry(p, false, isRegularNonSymlink); err != nil {
 				return nil
 			}
 
@@ -770,7 +813,7 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 			}
 
 			info, infoErr := d.Info()
-			if infoErr != nil || !info.Mode().IsRegular() || info.Size() > 4*1024*1024 {
+			if infoErr != nil || !info.Mode().IsRegular() || info.Size() > maxSearchFileBytes {
 				return nil // skip huge/non-regular files
 			}
 			f, fErr := os.Open(p)
@@ -778,30 +821,34 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 				return nil
 			}
 
-			// Sniff first 512 bytes for NUL to skip binary files cleanly.
-			nSniff, _ := f.Read(sniffBuf[:])
+			// Sniff first 512 bytes for NUL to skip binary files cleanly without extra Seek syscall.
+			nSniff, sniffErr := f.Read(sniffBuf[:])
 			if nSniff > 0 && bytes.IndexByte(sniffBuf[:nSniff], 0) >= 0 {
 				_ = f.Close()
 				return nil
 			}
+			var src io.Reader = f
 			if nSniff > 0 {
-				if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-					_ = f.Close()
-					return nil
+				if sniffErr == io.EOF {
+					src = bytes.NewReader(sniffBuf[:nSniff])
+				} else {
+					src = io.MultiReader(bytes.NewReader(sniffBuf[:nSniff]), f)
 				}
 			}
 
-			sc := bufio.NewScanner(f)
-			sc.Buffer(scanBuf, 1024*1024)
+			br.Reset(src)
 			lineNo := 0
 			hitLimit := false
-			for sc.Scan() {
+			for {
+				rawLine, ok, readErr := readSearchLine(br, &lineScratch, maxSearchFileBytes)
+				if readErr != nil || !ok {
+					break
+				}
 				lineNo++
 				if lineNo&255 == 0 && ctx.Err() != nil {
 					_ = f.Close()
 					return ctx.Err()
 				}
-				rawLine := sc.Bytes()
 				if rx.Match(rawLine) {
 					if len(out.Matches) >= limit {
 						hitLimit = true
@@ -828,6 +875,52 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 	})
 }
 
+// readSearchLine reads one logical line from br without failing on lines > 1 MB.
+// Lines <= 32 KB return a slice into br's internal buffer with zero allocations.
+func readSearchLine(br *bufio.Reader, scratch *[]byte, maxBytes int) ([]byte, bool, error) {
+	frag, rErr := br.ReadSlice('\n')
+	if rErr == nil || rErr == io.EOF {
+		if len(frag) == 0 && rErr == io.EOF {
+			return nil, false, nil
+		}
+		return trimLineEnding(frag), true, nil
+	}
+	if rErr != bufio.ErrBufferFull {
+		return nil, false, rErr
+	}
+	buf := (*scratch)[:0]
+	buf = append(buf, frag...)
+	for {
+		frag, rErr = br.ReadSlice('\n')
+		if len(frag) > 0 && len(buf) < maxBytes {
+			take := len(frag)
+			if len(buf)+take > maxBytes {
+				take = maxBytes - len(buf)
+			}
+			buf = append(buf, frag[:take]...)
+		}
+		if rErr == bufio.ErrBufferFull {
+			continue
+		}
+		if rErr != nil && rErr != io.EOF {
+			*scratch = buf
+			return nil, false, rErr
+		}
+		*scratch = buf
+		return trimLineEnding(buf), true, nil
+	}
+}
+
+func trimLineEnding(b []byte) []byte {
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+	}
+	if n := len(b); n > 0 && b[n-1] == '\r' {
+		b = b[:n-1]
+	}
+	return b
+}
+
 type fsManageInput struct {
 	Action        string `json:"action" jsonschema:"Operation to perform: mkdir, copy, move, or delete"`
 	Path          string `json:"path" jsonschema:"Source or target path"`
@@ -848,6 +941,9 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 		Name:        "fs_manage",
 		Title:       "Manage Files and Directories",
 		Description: "Create directories, copy, move/rename, or delete files and folders.",
+		InputSchema: tools.InputSchemaWithEnums[fsManageInput](map[string][]any{
+			"action": {"mkdir", "copy", "move", "delete"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
@@ -930,6 +1026,12 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err != nil {
 				return fsManageOutput{}, err
 			}
+			// Stat once up front so all 4 (recursive x use_recycle_bin) combinations
+			// return a consistent not-found error on missing paths.
+			info, statErr := os.Lstat(absSrc)
+			if statErr != nil {
+				return fsManageOutput{}, statErr
+			}
 			useRecycle := runtime.GOOS == "windows" || runtime.GOOS == "linux"
 			if in.UseRecycleBin != nil {
 				useRecycle = *in.UseRecycleBin
@@ -939,7 +1041,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 					return fsManageOutput{}, errors.New("Recycle Bin/Trash deletion is not supported on this platform")
 				}
 				if !in.Recursive {
-					if err := checkNonEmptyDirForNonRecursiveDelete(absSrc); err != nil {
+					if err := checkNonEmptyDirForNonRecursiveDelete(absSrc, info); err != nil {
 						return fsManageOutput{}, err
 					}
 				}
@@ -969,11 +1071,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 	})
 }
 
-func checkNonEmptyDirForNonRecursiveDelete(absPath string) error {
-	info, err := os.Lstat(absPath)
-	if err != nil {
-		return err
-	}
+func checkNonEmptyDirForNonRecursiveDelete(absPath string, info os.FileInfo) error {
 	if !info.IsDir() {
 		return nil
 	}
@@ -1055,13 +1153,13 @@ func copyPath(ctx context.Context, pol *policy.Engine, src, dst string, recursiv
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 			linkInfo, statErr := os.Stat(p)
 			if statErr != nil {
 				return statErr
 			}
 			if linkInfo.IsDir() {
-				// Avoid recursing through directory symlinks during recursive copy.
+				// Avoid recursing through directory symlinks or Windows NTFS junctions during recursive copy.
 				return nil
 			}
 			if !linkInfo.Mode().IsRegular() {
@@ -1078,6 +1176,18 @@ func copyPath(ctx context.Context, pol *policy.Engine, src, dst string, recursiv
 		}
 		return copyFile(ctx, p, target, fi.Mode())
 	})
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func copyFile(ctx context.Context, src, dst string, mode fs.FileMode) error {
@@ -1108,10 +1218,15 @@ func copyFile(ctx context.Context, src, dst string, mode fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, cpErr := io.Copy(out, in)
+	_, cpErr := io.Copy(out, ctxReader{ctx: ctx, r: in})
 	closeErr := out.Close()
 	if cpErr != nil {
+		_ = os.Remove(dst)
 		return cpErr
 	}
-	return closeErr
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return closeErr
+	}
+	return nil
 }

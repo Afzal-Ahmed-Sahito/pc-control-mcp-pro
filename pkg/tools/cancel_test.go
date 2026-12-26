@@ -82,3 +82,39 @@ func TestCancelControllerLifecycle(t *testing.T) {
 	}
 	done2()
 }
+
+func TestCancelControllerCancelActiveNoCooldown(t *testing.T) {
+	var nilCC *CancelController
+	if n := nilCC.CancelActive(); n != 0 {
+		t.Fatalf("nil CancelActive() = %d, want 0", n)
+	}
+
+	cc := NewCancelController(5 * time.Second)
+	ctx1, done1, err := cc.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin 1: %v", err)
+	}
+	ctx2, done2, err := cc.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin 2: %v", err)
+	}
+
+	if n := cc.CancelActive(); n != 2 {
+		t.Fatalf("CancelActive() = %d, want 2", n)
+	}
+	if ctx1.Err() == nil || ctx2.Err() == nil {
+		t.Fatal("expected both active contexts to be cancelled")
+	}
+	done1()
+	done2()
+
+	// CancelActive must NOT engage the 5s Esc cooldown.
+	ctx3, done3, err := cc.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("Begin immediately after CancelActive failed: %v", err)
+	}
+	if ctx3.Err() != nil {
+		t.Fatal("expected new context to be active")
+	}
+	done3()
+}

@@ -89,7 +89,7 @@ Recycle Bin, and lock my screen when you finish
 - **Permissions.** Start with `--profile readonly` for inspection. Read-only tools can still disclose sensitive data. Use `policy.disabled_tools` and path rules in [your configuration](config.example.yaml) to limit access. File deletes use the platform trash by default where supported.
 - **Approvals.** Keep confirmations enabled for destructive actions. Hidden instructions in untrusted files or websites could trigger commands if you grant persistent approval. Approving `batch` covers every step inside it. Prefer one-time approval. The separate `batch_read` tool rejects writes and shell commands.
 
-To stop remote work, press physical `Esc` on Windows to cancel active tool calls, pause access in the [local dashboard](http://127.0.0.1:8765/ui) or the Windows tray, or stop the server with `Ctrl+C`. Run `gemini-pc-mcp revoke` to revoke all paired clients and tokens. See the [threat model](docs/security.md).
+To stop remote work, press physical `Esc` on Windows to cancel active tool calls, click **pause** in the [local dashboard](http://127.0.0.1:8765/ui) or **Pause Remote Access** in the Windows tray, or stop the server with `Ctrl+C`. Run `gemini-pc-mcp revoke` to revoke all paired clients and tokens. See the [threat model](docs/security.md).
 
 ## How to use it (Gemini web and mobile)
 
@@ -97,7 +97,7 @@ To stop remote work, press physical `Esc` on Windows to cancel active tool calls
 
 **Windows 10 or 11.** Download and extract the x64 (`amd64`) or ARM64 ZIP from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases). Run it in your signed-in desktop session. The commands below assume the executable is in `bin`. If you're already in the extracted folder, use `.\gemini-pc-mcp.exe` instead.
 
-**Linux/X11.** Download and extract the Linux x64 (`amd64`) or ARM64 `.tar.gz` archive from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases) (v0.3.0+), or build from source. Wayland desktop control and the Linux tray are unsupported.
+**Linux/X11.** Download and extract the Linux x64 (`amd64`) or ARM64 `.tar.gz` archive from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases) (v0.3.0+), or build from source. Wayland desktop control and the Linux tray are unsupported. Published release archives target Windows and Linux/X11 only; macOS is currently stubbed and excluded from release archives.
 
 To build either version from source, install Git and Go 1.27+.
 
@@ -155,7 +155,7 @@ Copy the public URL ending in `/mcp` from the terminal. Keep the PIN private. Th
 
 1. Open [Gemini on the web](https://gemini.google.com) and go to **Settings -> Connected Apps -> Custom apps**. If needed, look under **Personal Intelligence**. Check [Google's eligibility and setup guide](https://support.google.com/gemini/answer/17209137) if the option is missing.
 2. Add the public MCP URL and select **Next**.
-3. Review the connection request on your PC's authorization page, enter your six-digit PIN and select **Approve Access**.
+3. Review the connection request on your PC's authorization page, enter your six-digit PIN and select **Approve access**.
 4. Select **Connect**. On the web or in the Gemini mobile app, type `@`, select **PC Control** and try `List my open windows`.
 
 Pairing persists across restarts while the public URL and credentials remain valid. The PC, desktop session, server and tunnel must be running for remote control. See [troubleshooting](docs/gemini-app-setup.md#common-issues).
@@ -197,10 +197,12 @@ Read-only MCP resources: `host://system/summary`, `host://windows/open`, `host:/
 
 ## Configuration and CLI
 
-Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`ui.overlay_mode: "gui" | "all"`, `ui.hide_overlay_in_capture`, `ui.border_color`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). The overlay is available on Windows and X11; the tray is Windows-only.
+Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`auth.data_dir`, `ui.overlay_mode: "gui" | "all"`, `ui.hide_overlay_in_capture`, `ui.border_color`, `ui.border_thickness`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). The overlay is available on Windows and X11; the tray is Windows-only.
+
+Environment variable overrides (take precedence over `config.yaml`): `GEMINI_PC_MCP_HOST`, `GEMINI_PC_MCP_PORT`, `GEMINI_PC_MCP_PUBLIC_URL`, `GEMINI_PC_MCP_TUNNEL`, `GEMINI_PC_MCP_PASSPHRASE`, `GEMINI_PC_MCP_PROFILE`, and `GEMINI_PC_MCP_DATA_DIR`.
 
 ```text
-gemini-pc-mcp start    Run the MCP server (--transport, --tunnel, --public-url, --profile, --tray, --no-overlay, --no-smooth-mouse)
+gemini-pc-mcp start    Run the MCP server (--config, --transport, --host, --port, --tunnel, --ngrok-domain, --public-url, --profile, --passphrase, --tray, --no-overlay, --no-smooth-mouse)
 gemini-pc-mcp init     Create default config.yaml
 gemini-pc-mcp doctor   Check OS, desktop session, shell, tunnels, config, and OAuth state
 gemini-pc-mcp revoke   Invalidate all paired OAuth clients and tokens
@@ -226,7 +228,7 @@ flowchart LR
 
 ## Platform status & contributing
 
-Windows is fully implemented using pure Go and Win32 syscalls (no CGo). Linux supports X11 screen capture, XTEST mouse/keyboard input, EWMH window management, the screen-edge activity overlay, AT-SPI accessibility inspection when exposed by the desktop and application, system/process information, and supported desktop integrations. Wayland control and tray support are not implemented on Linux. Other operating systems use fallback stubs. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+Windows is fully implemented using pure Go and Win32 syscalls (no CGo). Linux supports X11 screen capture, XTEST mouse/keyboard input, EWMH window management, the screen-edge activity overlay, AT-SPI accessibility inspection when exposed by the desktop and application, system/process information, and supported desktop integrations. Published release archives target Windows and Linux/X11 (x64 and ARM64) only. Wayland control and tray support are not implemented on Linux. macOS is currently unimplemented (stubbed in `internal/platform/other.go`) and excluded from release archives until a native macOS backend exists. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
 
 ## License
 

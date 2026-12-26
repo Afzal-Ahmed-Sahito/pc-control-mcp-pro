@@ -363,8 +363,9 @@
   }
 
   function showLinuxDownloads(data) {
-    const linuxAmd64 = safeReleaseURL(data.linuxAmd64, FALLBACK_LINUX_AMD64);
-    const linuxArm64 = safeReleaseURL(data.linuxArm64, FALLBACK_LINUX_ARM64);
+    const hasRelease = Boolean(data && typeof data.tag === "string" && data.tag);
+    const linuxAmd64 = safeReleaseURL(data && data.linuxAmd64, hasRelease ? "" : FALLBACK_LINUX_AMD64);
+    const linuxArm64 = safeReleaseURL(data && data.linuxArm64, hasRelease ? "" : FALLBACK_LINUX_ARM64);
     linuxAvailable = Boolean(linuxAmd64 || linuxArm64);
     for (const [arch, url] of [["amd64", linuxAmd64], ["arm64", linuxArm64]]) {
       document.querySelectorAll("[data-download-linux-" + arch + "]").forEach(link => {
@@ -377,6 +378,9 @@
       el.hidden = linuxAvailable;
     });
     document.querySelector("[data-linux-binary]").hidden = !linuxAvailable;
+    if (os === "linux" && !linuxAvailable && activeCmdKey === "tailscale") {
+      showSetup("linux", "build");
+    }
   }
 
   function showRelease(data) {

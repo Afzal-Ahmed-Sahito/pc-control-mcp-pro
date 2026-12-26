@@ -137,3 +137,66 @@ func BenchmarkResizeBilinearBGRX(b *testing.B) {
 		_ = resizeBilinearBGRX(src, 1920, 1080, 1280, 720, dst)
 	}
 }
+
+func TestBGRXToYCbCrAccuracyAndEdgeCases(t *testing.T) {
+	// Invalid inputs must return empty YCbCr without panicking.
+	if got := copyBGRXToYCbCr(nil, 10, 10, nil); got.Bounds() != (image.Rectangle{}) {
+		t.Fatalf("copyBGRXToYCbCr(nil): got %v, want empty", got.Bounds())
+	}
+	if got := resizeBilinearBGRXToYCbCr(nil, 10, 10, 5, 5, nil); got.Bounds() != (image.Rectangle{}) {
+		t.Fatalf("resizeBilinearBGRXToYCbCr(nil): got %v, want empty", got.Bounds())
+	}
+
+	// Solid color with odd dimensions tests both interior 2x2 quads and right/bottom odd edges.
+	const w, h = 17, 13
+	want := color.RGBA{R: 54, G: 148, B: 221, A: 255}
+	bgrx := make([]byte, w*h*4)
+	for i := 0; i < len(bgrx); i += 4 {
+		bgrx[i+0] = want.B
+		bgrx[i+1] = want.G
+		bgrx[i+2] = want.R
+		bgrx[i+3] = 0
+	}
+
+	wy, wcb, wcr := color.RGBToYCbCr(want.R, want.G, want.B)
+	copied := copyBGRXToYCbCr(bgrx, w, h, nil)
+	if copied.Bounds() != image.Rect(0, 0, w, h) {
+		t.Fatalf("copyBGRXToYCbCr bounds = %v, want 0..%d x 0..%d", copied.Bounds(), w, h)
+	}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			got := copied.YCbCrAt(x, y)
+			if got.Y != wy || got.Cb != wcb || got.Cr != wcr {
+				t.Fatalf("copyBGRXToYCbCr(%d,%d) = (%d,%d,%d), want (%d,%d,%d)", x, y, got.Y, got.Cb, got.Cr, wy, wcb, wcr)
+			}
+		}
+	}
+
+	scaled := resizeBilinearBGRXToYCbCr(bgrx, w, h, 9, 7, nil)
+	if scaled.Bounds() != image.Rect(0, 0, 9, 7) {
+		t.Fatalf("resizeBilinearBGRXToYCbCr bounds = %v, want 9x7", scaled.Bounds())
+	}
+	for y := 0; y < 7; y++ {
+		for x := 0; x < 9; x++ {
+			got := scaled.YCbCrAt(x, y)
+			if got.Y != wy || got.Cb != wcb || got.Cr != wcr {
+				t.Fatalf("resizeBilinearBGRXToYCbCr(%d,%d) = (%d,%d,%d), want (%d,%d,%d)", x, y, got.Y, got.Cb, got.Cr, wy, wcb, wcr)
+			}
+		}
+	}
+}
+
+func BenchmarkResizeBilinearBGRXToYCbCr(b *testing.B) {
+	src := make([]byte, 1920*1080*4)
+	for i := 0; i < len(src); i += 4 {
+		src[i] = byte(i)
+		src[i+1] = byte(i >> 2)
+		src[i+2] = byte(i >> 4)
+	}
+	dst := image.NewYCbCr(image.Rect(0, 0, 1280, 720), image.YCbCrSubsampleRatio420)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = resizeBilinearBGRXToYCbCr(src, 1920, 1080, 1280, 720, dst)
+	}
+}

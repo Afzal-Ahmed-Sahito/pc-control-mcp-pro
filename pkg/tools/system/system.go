@@ -3,7 +3,9 @@ package system
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -136,7 +138,14 @@ func registerNotify(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in notifyInput) (notifyOutput, error) {
-		if err := deps.Platform.Notify(ctx, in.Title, in.Message); err != nil {
+		if strings.TrimSpace(in.Message) == "" {
+			return notifyOutput{}, errors.New("message is required")
+		}
+		title := strings.TrimSpace(in.Title)
+		if title == "" {
+			title = "PC Control"
+		}
+		if err := deps.Platform.Notify(ctx, title, in.Message); err != nil {
 			return notifyOutput{}, err
 		}
 		return notifyOutput{Status: "sent"}, nil
@@ -144,7 +153,7 @@ func registerNotify(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type mediaControlInput struct {
-	Action string `json:"action" jsonschema:"Action: play_pause, next, prev, stop, mute, volume_up, or volume_down"`
+	Action string `json:"action" jsonschema:"Action: play_pause (aliases: play, pause), next, prev (alias: previous), stop, mute, volume_up, or volume_down"`
 	Steps  int    `json:"steps,omitempty" jsonschema:"Number of volume steps for volume_up/volume_down (default 1, max 50)"`
 }
 
@@ -157,7 +166,10 @@ func registerMediaControl(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "media_control",
 		Title:       "Control Volume & Media",
-		Description: "Control host audio volume (mute, volume_up, volume_down) and media playback (play_pause, next, prev, stop).",
+		Description: "Control host audio volume (mute, volume_up, volume_down) and media playback (play_pause, play, pause, next, prev, previous, stop).",
+		InputSchema: tools.InputSchemaWithEnums[mediaControlInput](map[string][]any{
+			"action": {"play_pause", "play", "pause", "next", "prev", "previous", "stop", "mute", "volume_up", "volume_down"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(false),
@@ -172,8 +184,8 @@ func registerMediaControl(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type systemPowerInput struct {
-	Action     string `json:"action" jsonschema:"Action: lock the session, sleep the computer, or set display brightness where supported"`
-	Brightness int    `json:"brightness,omitempty" jsonschema:"Display brightness percentage 0-100 (required when action=brightness)"`
+	Action     string `json:"action" jsonschema:"Action: lock, sleep, or brightness"`
+	Brightness *int   `json:"brightness,omitempty" jsonschema:"Display brightness percentage 0-100 (required when action=brightness)"`
 }
 
 type systemPowerOutput struct {
@@ -185,17 +197,28 @@ func registerSystemPower(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "system_power",
 		Title:       "Control PC Power & Brightness",
-		Description: "Lock the desktop session, put the computer to sleep, or set display brightness where supported (0-100%).",
+		Description: "Lock the desktop session (lock), put the computer to sleep (sleep), or set display brightness (brightness, 0-100%) where supported.",
+		InputSchema: tools.InputSchemaWithEnums[systemPowerInput](map[string][]any{
+			"action": {"lock", "sleep", "brightness"},
+		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in systemPowerInput) (systemPowerOutput, error) {
-		if err := deps.Platform.PowerAction(ctx, in.Action, in.Brightness); err != nil {
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		brightness := 0
+		if action == "brightness" {
+			if in.Brightness == nil {
+				return systemPowerOutput{}, errors.New("brightness (0-100) is required when action is brightness")
+			}
+			brightness = *in.Brightness
+		}
+		if err := deps.Platform.PowerAction(ctx, action, brightness); err != nil {
 			return systemPowerOutput{}, err
 		}
-		return systemPowerOutput{Action: in.Action, Status: "ok"}, nil
+		return systemPowerOutput{Action: action, Status: "ok"}, nil
 	})
 }
 
