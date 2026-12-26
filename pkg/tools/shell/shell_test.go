@@ -674,24 +674,29 @@ func TestSpillFileCleanupAndStaleSweep(t *testing.T) {
 		t.Fatalf("expected cleanupTrackedSpillFiles to delete %s, stat err=%v", spillPath, err)
 	}
 
-	// 2. sweepStaleSpillFiles removes only stale gemini-pc-mcp-stdout/stderr-*.log files.
+	// 2. sweepStaleSpillFiles removes only stale gemini-pc-mcp-{stdout,stderr,session}-*.log files.
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "gemini-pc-mcp-stdout-old.log")
+	staleSession := filepath.Join(dir, "gemini-pc-mcp-session-old.log")
 	fresh := filepath.Join(dir, "gemini-pc-mcp-stdout-new.log")
 	other := filepath.Join(dir, "unrelated-old.log")
-	for _, p := range []string{stale, fresh, other} {
+	for _, p := range []string{stale, staleSession, fresh, other} {
 		if err := os.WriteFile(p, []byte("log"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	oldTime := time.Now().Add(-2 * time.Hour)
 	_ = os.Chtimes(stale, oldTime, oldTime)
+	_ = os.Chtimes(staleSession, oldTime, oldTime)
 	_ = os.Chtimes(other, oldTime, oldTime)
 
 	sweepStaleSpillFiles(dir, 30*time.Minute)
 
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("expected stale spill log to be swept, err=%v", err)
+	}
+	if _, err := os.Stat(staleSession); !os.IsNotExist(err) {
+		t.Fatalf("expected stale legacy session spill log to be swept, err=%v", err)
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("fresh spill log should be kept, err=%v", err)

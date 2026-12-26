@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -469,6 +470,65 @@ func decodePreparer[In any](
 	}
 }
 
+// beginToolContext starts a cancellable tool/resource context tied to CancelController
+// and (when present) the outer HTTP request's Done() channel.
+func beginToolContext(ctx context.Context, cc *CancelController) (context.Context, func(), *atomic.Bool, error) {
+	callCtx, cancelDone, err := cc.Begin(ctx)
+	if err != nil {
+		return nil, func() {}, nil, err
+	}
+	var httpDisconnected atomic.Bool
+	httpDone := HTTPRequestDone(ctx)
+	if httpDone == nil {
+		return callCtx, cancelDone, &httpDisconnected, nil
+	}
+
+	select {
+	case <-httpDone:
+		httpDisconnected.Store(true)
+		cancelDone()
+		return nil, func() {}, &httpDisconnected, context.Canceled
+	default:
+	}
+
+	reqCtx, reqCancel := context.WithCancel(callCtx)
+	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-httpDone:
+			httpDisconnected.Store(true)
+			reqCancel()
+		case <-watchStop:
+		}
+	}()
+
+	cleanup := func() {
+		close(watchStop)
+		<-watchDone
+		reqCancel()
+		cancelDone()
+	}
+	return reqCtx, cleanup, &httpDisconnected, nil
+}
+
+func classifyCancelError(outerCtx, callCtx context.Context, httpDisconnected *atomic.Bool, pol *policy.Engine, err error) error {
+	if err == nil {
+		return nil
+	}
+	if httpDisconnected != nil && httpDisconnected.Load() {
+		return context.Canceled
+	}
+	if callCtx.Err() != nil && outerCtx.Err() == nil {
+		if pol != nil && pol.Paused() {
+			return policy.ErrPaused
+		}
+		return ErrUserCancelled
+	}
+	return err
+}
+
 func registerTool[In any](
 	srv *mcp.Server,
 	deps Dependencies,
@@ -525,7 +585,7 @@ func registerTool[In any](
 			}
 		}
 
-		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		callCtx, done, httpDisconnected, cancelErr := beginToolContext(ctx, deps.Cancel)
 		if cancelErr != nil {
 			recordAudit(policy.AuditEvent{
 				ClientID:   clientID,
@@ -545,9 +605,7 @@ func registerTool[In any](
 		}
 
 		res, err := handler(callCtx, input)
-		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
-			err = ErrUserCancelled
-		}
+		err = classifyCancelError(ctx, callCtx, httpDisconnected, deps.Policy, err)
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -667,7 +725,7 @@ func RegisterResource(
 			}
 		}
 
-		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		callCtx, done, httpDisconnected, cancelErr := beginToolContext(ctx, deps.Cancel)
 		if cancelErr != nil {
 			recordAudit(cancelErr)
 			return nil, cancelErr
@@ -675,9 +733,7 @@ func RegisterResource(
 		defer done()
 
 		out, err := handler(callCtx, req)
-		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
-			err = ErrUserCancelled
-		}
+		err = classifyCancelError(ctx, callCtx, httpDisconnected, deps.Policy, err)
 		recordAudit(err)
 		return out, err
 	})

@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -626,5 +627,93 @@ func TestPolicyGettersAndCheckToolNoRateLimit(t *testing.T) {
 	}
 	if err := eng.CheckCommand("echo hi"); !errors.Is(err, ErrPaused) {
 		t.Fatalf("expected ErrPaused in CheckCommand, got %v", err)
+	}
+}
+
+func TestWindowsNTFSJunctionCannotEscapePolicy(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific NTFS junction policy test")
+	}
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	outside := filepath.Join(base, "outside")
+	denied := filepath.Join(allowed, "denied")
+	toDelete := filepath.Join(base, "ephemeral")
+	for _, d := range []string{allowed, outside, denied, toDelete} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("outside-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(denied, "secret.txt"), []byte("denied-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeJunction := func(link, target string) {
+		t.Helper()
+		out, err := exec.Command("cmd.exe", "/C", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s failed: %v (%s)", link, target, err, string(out))
+		}
+	}
+	jOutside := filepath.Join(allowed, "j_outside")
+	jDenied := filepath.Join(allowed, "j_denied")
+	jDangling := filepath.Join(allowed, "j_dangling")
+	makeJunction(jOutside, outside)
+	makeJunction(jDenied, denied)
+	makeJunction(jDangling, toDelete)
+	if err := os.Remove(toDelete); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig().Policy
+	cfg.Profile = config.ProfileBalanced
+	cfg.AuditLogPath = ""
+	cfg.AllowedPaths = []string{allowed}
+	cfg.DeniedPaths = []string{denied}
+
+	eng, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	blockedPaths := []string{
+		jOutside,
+		filepath.Join(jOutside, "ext.txt"),
+		filepath.Join(jOutside, "new_escape.txt"),
+		filepath.Join(jOutside, "sub", "nested_escape.txt"),
+		jDenied,
+		filepath.Join(jDenied, "secret.txt"),
+		filepath.Join(jDenied, "new_denied.txt"),
+		jDangling,
+		filepath.Join(jDangling, "new_dangling.txt"),
+	}
+	for _, p := range blockedPaths {
+		if err := eng.CheckPath(p, false); err == nil {
+			t.Fatalf("CheckPath(%q, read) unexpectedly succeeded across NTFS junction", p)
+		}
+		if err := eng.CheckPath(p, true); err == nil {
+			t.Fatalf("CheckPath(%q, write) unexpectedly succeeded across NTFS junction", p)
+		}
+		if err := eng.CheckPathTree(p, true); err == nil {
+			t.Fatalf("CheckPathTree(%q, write) unexpectedly succeeded across NTFS junction", p)
+		}
+	}
+
+	// PathWalkChecker must also reject junctions (both via CheckDir and CheckEntry with isRegularNonSymlink=false).
+	walker := eng.NewPathWalkChecker(false)
+	if err := walker.CheckDir(allowed); err != nil {
+		t.Fatalf("CheckDir(allowed): %v", err)
+	}
+	for _, j := range []string{jOutside, jDenied, jDangling} {
+		if err := walker.CheckDir(j); err == nil {
+			t.Fatalf("walker.CheckDir(%q) unexpectedly allowed junction", j)
+		}
+		if err := walker.CheckEntry(j, false, false); err == nil {
+			t.Fatalf("walker.CheckEntry(%q, false, false) unexpectedly allowed junction", j)
+		}
 	}
 }

@@ -607,3 +607,158 @@ func TestIsGUIToolAndActivityLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPDisconnectCancelsToolWithoutEscCooldown(t *testing.T) {
+	cfg := config.DefaultConfig().Policy
+	cfg.AuditLogPath = ""
+	cfg.RateLimitPerMin = 0
+	pol, err := policy.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	cc := NewCancelController(5 * time.Second)
+	reg := NewRegistry()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	deps := Dependencies{Policy: pol, Cancel: cc, Registry: reg, Transport: "http"}
+
+	started := make(chan struct{}, 2)
+	Register(srv, deps, &mcp.Tool{
+		Name:        "slow_http",
+		Title:       "Slow HTTP",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ struct{}) (string, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+
+	// Simulate detached outer context (like go-sdk xcontext.Detach) with WithHTTPRequestDone.
+	httpDone := make(chan struct{})
+	detachedCtx := WithHTTPRequestDone(context.Background(), httpDone)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, invErr := reg.invoke(detachedCtx, "slow_http", nil, true)
+		errCh <- invErr
+	}()
+
+	<-started
+	close(httpDone)
+
+	select {
+	case invErr := <-errCh:
+		if !errors.Is(invErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on HTTP disconnect, got %v", invErr)
+		}
+		if errors.Is(invErr, ErrUserCancelled) {
+			t.Fatalf("HTTP disconnect must NOT return ErrUserCancelled, got %v", invErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for HTTP disconnect cancellation")
+	}
+
+	// HTTP disconnect must NOT engage the 5s Esc cooldown.
+	if _, done, err := cc.Begin(context.Background()); err != nil {
+		t.Fatalf("HTTP disconnect unexpectedly triggered Esc cooldown: %v", err)
+	} else {
+		done()
+	}
+
+	// Pre-closed httpDone must fail immediately without running handler.
+	preClosed := make(chan struct{})
+	close(preClosed)
+	_, _, preErr := reg.invoke(WithHTTPRequestDone(context.Background(), preClosed), "slow_http", nil, true)
+	if !errors.Is(preErr, context.Canceled) {
+		t.Fatalf("expected immediate context.Canceled on pre-closed httpDone, got %v", preErr)
+	}
+}
+
+func TestMidFlightPauseReturnsErrPausedNotEsc(t *testing.T) {
+	cfg := config.DefaultConfig().Policy
+	cfg.AuditLogPath = ""
+	cfg.RateLimitPerMin = 0
+	pol, err := policy.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	cc := NewCancelController(50 * time.Millisecond)
+	reg := NewRegistry()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	deps := Dependencies{Policy: pol, Cancel: cc, Registry: reg, Transport: "http"}
+
+	toolStarted := make(chan struct{}, 2)
+	Register(srv, deps, &mcp.Tool{
+		Name:        "wait_tool",
+		Title:       "Wait Tool",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ struct{}) (string, error) {
+		toolStarted <- struct{}{}
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+
+	resStarted := make(chan struct{}, 1)
+	RegisterResource(srv, deps, &mcp.Resource{URI: "host://wait/res", Name: "wait"}, "resource:wait", "",
+		func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			resStarted <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+	// 1. Mid-flight pause must return policy.ErrPaused (NOT ErrUserCancelled).
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, invErr := reg.invoke(context.Background(), "wait_tool", nil, true)
+		errCh <- invErr
+	}()
+	<-toolStarted
+	pol.SetPaused(true)
+	cc.CancelActive()
+	if invErr := <-errCh; !errors.Is(invErr, policy.ErrPaused) {
+		t.Fatalf("mid-flight pause returned %v, want policy.ErrPaused", invErr)
+	}
+
+	// Unpause and verify Esc Trigger() still returns ErrUserCancelled.
+	pol.SetPaused(false)
+	go func() {
+		_, _, invErr := reg.invoke(context.Background(), "wait_tool", nil, true)
+		errCh <- invErr
+	}()
+	<-toolStarted
+	cc.Trigger()
+	if invErr := <-errCh; !errors.Is(invErr, ErrUserCancelled) {
+		t.Fatalf("mid-flight Esc returned %v, want ErrUserCancelled", invErr)
+	}
+	time.Sleep(65 * time.Millisecond) // let 50ms Esc cooldown expire
+
+	// 2. Resource mid-flight pause also returns policy.ErrPaused.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	resErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: "host://wait/res"})
+		resErrCh <- rErr
+	}()
+	<-resStarted
+	pol.SetPaused(true)
+	cc.CancelActive()
+	rErr := <-resErrCh
+	if rErr == nil || !strings.Contains(rErr.Error(), "paused") {
+		t.Fatalf("mid-flight resource pause returned %v, want paused error", rErr)
+	}
+}

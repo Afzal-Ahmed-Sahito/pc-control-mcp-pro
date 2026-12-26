@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -1192,6 +1194,7 @@ func TestAPIRevokePerClientAndDashboardUX(t *testing.T) {
 		`id="clientsBody"`,
 		`id="feedback"`,
 		`setOffline`,
+		`#clientsBody button`,
 		`PLACEHOLDERS`,
 		`lastAuditSig`,
 		`revokeClient`,
@@ -1243,4 +1246,139 @@ func TestResolveVersionStatusRecorderAndRunStdio(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_ = RunStdio(ctx, mcpSrv)
+}
+
+func TestHTTPDisconnectCancelsInFlightToolWithoutCooldown(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	cancelCtrl := tools.NewCancelController(3500 * time.Millisecond)
+	reg := tools.NewRegistry()
+	defer reg.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+		Cancel:    cancelCtrl,
+		Registry:  reg,
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(NewHTTPHandler(mcpSrv, authSrv, pol))
+	defer ts.Close()
+	authSrv.SetPublicURL(ts.URL)
+
+	rawToken := "uat2-disconnect-test-token"
+	sum := sha256.Sum256([]byte(rawToken))
+	now := time.Now().UTC()
+	if err := store.PutClient(&auth.Client{
+		ClientID:                "uat2-client",
+		ClientName:              "Disconnect Test",
+		RedirectURIs:            []string{"https://client.example/cb"},
+		TokenEndpointAuthMethod: "none",
+		CreatedAt:               now,
+		Source:                  "dcr",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutTokens(&auth.TokenRecord{
+		TokenHash:  hex.EncodeToString(sum[:]),
+		ClientID:   "uat2-client",
+		ClientName: "Disconnect Test",
+		Scopes:     []string{auth.DefaultScope},
+		Resource:   ts.URL + "/mcp",
+		IssuedAt:   now,
+		ExpiresAt:  now.Add(time.Hour),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	sleepCmd := "ping -n 20 127.0.0.1 >nul"
+	if runtime.GOOS != "windows" {
+		sleepCmd = "sleep 20"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "shell_exec",
+			"arguments": map[string]any{
+				"shell":       testInteractiveShell(),
+				"command":     sleepCmd,
+				"timeout_sec": 30,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/mcp", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+rawToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	// Explicitly test MCP 2025-03-26 where go-sdk@v1.9.1 detaches req.Context().
+	req.Header.Set("MCP-Protocol-Version", "2025-03-26")
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := ts.Client().Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		reqDone <- err
+	}()
+
+	// Wait until shell_exec is actively executing inside the server.
+	activeDeadline := time.Now().Add(5 * time.Second)
+	for !cancelCtrl.HasActive() {
+		if time.Now().After(activeDeadline) {
+			reqCancel()
+			t.Fatal("timed out waiting for in-flight shell_exec to start")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Abort the HTTP client request mid-flight.
+	disconnectAt := time.Now()
+	reqCancel()
+	<-reqDone
+
+	// The in-flight tool call must cancel promptly (far below the 20s sleep / 30s timeout).
+	cancelDeadline := time.Now().Add(3 * time.Second)
+	for cancelCtrl.HasActive() {
+		if time.Now().After(cancelDeadline) {
+			t.Fatal("in-flight shell_exec was not cancelled after HTTP client disconnect")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if elapsed := time.Since(disconnectAt); elapsed > 3*time.Second {
+		t.Fatalf("cancellation took too long after HTTP disconnect: %v", elapsed)
+	}
+
+	// HTTP disconnect must NOT trigger the Esc cooldown window.
+	_, done, err := cancelCtrl.Begin(context.Background())
+	if err != nil {
+		t.Fatalf("HTTP disconnect unexpectedly triggered Esc cooldown: %v", err)
+	}
+	done()
 }

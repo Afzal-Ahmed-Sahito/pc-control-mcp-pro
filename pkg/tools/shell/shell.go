@@ -352,7 +352,9 @@ func sweepStaleSpillFiles(dir string, maxAge time.Duration) {
 		if !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		if !strings.HasPrefix(name, "gemini-pc-mcp-stdout-") && !strings.HasPrefix(name, "gemini-pc-mcp-stderr-") {
+		if !strings.HasPrefix(name, "gemini-pc-mcp-stdout-") &&
+			!strings.HasPrefix(name, "gemini-pc-mcp-stderr-") &&
+			!strings.HasPrefix(name, "gemini-pc-mcp-session-") {
 			continue
 		}
 		info, infoErr := entry.Info()

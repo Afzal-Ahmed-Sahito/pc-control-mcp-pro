@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -551,5 +552,123 @@ func TestFSListOptionalPathAndAdditionalCoverage(t *testing.T) {
 		"end_line":   2,
 	}); !res.IsError {
 		t.Fatal("expected fs_read with end_line < start_line to fail")
+	}
+}
+
+func TestWindowsNTFSJunctionBlockedAcrossFSTools(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific NTFS junction FS tools test")
+	}
+	base := t.TempDir()
+	allowed := filepath.Join(base, "allowed")
+	outside := filepath.Join(base, "outside")
+	denied := filepath.Join(allowed, "denied")
+	for _, d := range []string{allowed, outside, denied} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(allowed, "ok.txt"), []byte("OK_CONTENT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("OUTSIDE_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(denied, "sec.txt"), []byte("DENIED_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeJunction := func(link, target string) {
+		t.Helper()
+		out, err := exec.Command("cmd.exe", "/C", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Fatalf("mklink /J %s -> %s failed: %v (%s)", link, target, err, string(out))
+		}
+	}
+	jOutside := filepath.Join(allowed, "j_outside")
+	jDenied := filepath.Join(allowed, "j_denied")
+	makeJunction(jOutside, outside)
+	makeJunction(jDenied, denied)
+
+	sess, _, _ := newTestFSClient(t, func(c *config.PolicyConfig) {
+		c.AllowedPaths = []string{allowed}
+		c.DeniedPaths = []string{denied}
+	})
+
+	// 1. fs_write creating a new file through junctions must fail and write nothing on disk.
+	escOutside := filepath.Join(jOutside, "escaped.txt")
+	if res := callFSTool(t, sess, "fs_write", map[string]any{"path": escOutside, "content": "pwn"}); !res.IsError {
+		t.Fatalf("expected fs_write via j_outside to fail, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escaped.txt")); !os.IsNotExist(err) {
+		t.Fatal("fs_write escaped allowed_paths via NTFS junction!")
+	}
+
+	escDenied := filepath.Join(jDenied, "escaped.txt")
+	if res := callFSTool(t, sess, "fs_write", map[string]any{"path": escDenied, "content": "pwn"}); !res.IsError {
+		t.Fatalf("expected fs_write via j_denied to fail, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(denied, "escaped.txt")); !os.IsNotExist(err) {
+		t.Fatal("fs_write escaped denied_paths via NTFS junction!")
+	}
+
+	// 2. fs_read & fs_edit through junctions must fail.
+	if res := callFSTool(t, sess, "fs_read", map[string]any{"path": filepath.Join(jOutside, "ext.txt")}); !res.IsError {
+		t.Fatalf("expected fs_read via j_outside to fail, got %+v", res)
+	}
+	if res := callFSTool(t, sess, "fs_read", map[string]any{"path": filepath.Join(jDenied, "sec.txt")}); !res.IsError {
+		t.Fatalf("expected fs_read via j_denied to fail, got %+v", res)
+	}
+	if res := callFSTool(t, sess, "fs_edit", map[string]any{"path": filepath.Join(jOutside, "ext.txt"), "old_text": "OUTSIDE", "new_text": "X"}); !res.IsError {
+		t.Fatalf("expected fs_edit via j_outside to fail, got %+v", res)
+	}
+
+	// 3. fs_list & fs_search rooted directly on a junction must fail (not return empty 200!).
+	for _, j := range []string{jOutside, jDenied} {
+		if res := callFSTool(t, sess, "fs_list", map[string]any{"path": j}); !res.IsError {
+			t.Fatalf("expected fs_list rooted on junction %q to fail, got %+v", j, res)
+		}
+		if res := callFSTool(t, sess, "fs_search", map[string]any{"root": j, "content_regex": "SECRET"}); !res.IsError {
+			t.Fatalf("expected fs_search rooted on junction %q to fail, got %+v", j, res)
+		}
+	}
+
+	// 4. fs_list & fs_search rooted on allowed must not leak j_outside or j_denied entries/contents.
+	listRes := callFSTool(t, sess, "fs_list", map[string]any{"path": allowed, "depth": 3})
+	if listRes.IsError {
+		t.Fatalf("fs_list(allowed) failed: %+v", listRes)
+	}
+	var listOut fsListOutput
+	if err := json.Unmarshal([]byte(listRes.Content[0].(*mcp.TextContent).Text), &listOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range listOut.Entries {
+		if strings.Contains(e.Path, "j_outside") || strings.Contains(e.Path, "j_denied") || strings.Contains(e.Path, "denied") {
+			t.Fatalf("fs_list(allowed) leaked junction/denied entry: %+v", e)
+		}
+	}
+
+	searchRes := callFSTool(t, sess, "fs_search", map[string]any{"root": allowed, "content_regex": "SECRET"})
+	if searchRes.IsError {
+		t.Fatalf("fs_search(allowed) failed: %+v", searchRes)
+	}
+	var searchOut fsSearchOutput
+	if err := json.Unmarshal([]byte(searchRes.Content[0].(*mcp.TextContent).Text), &searchOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(searchOut.Matches) != 0 {
+		t.Fatalf("fs_search(allowed) leaked secret matches via junction: %+v", searchOut.Matches)
+	}
+
+	// 5. fs_manage copy/move/delete through junction must fail.
+	if res := callFSTool(t, sess, "fs_manage", map[string]any{
+		"action": "copy", "path": filepath.Join(jOutside, "ext.txt"), "dest_path": filepath.Join(allowed, "stolen.txt"),
+	}); !res.IsError {
+		t.Fatalf("expected fs_manage copy from j_outside to fail, got %+v", res)
+	}
+	if res := callFSTool(t, sess, "fs_manage", map[string]any{
+		"action": "delete", "path": filepath.Join(jOutside, "ext.txt"), "use_recycle_bin": false,
+	}); !res.IsError {
+		t.Fatalf("expected fs_manage delete via j_outside to fail, got %+v", res)
 	}
 }

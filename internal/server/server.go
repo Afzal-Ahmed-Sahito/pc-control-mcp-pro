@@ -117,11 +117,19 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			return mcpSrv
 		},
 		&mcp.StreamableHTTPOptions{
-			Stateless:                  true,
-			DisableLocalhostProtection: true,
+			Stateless:                    true,
+			DisableLocalhostProtection:   true,
+			PropagateRequestCancellation: true,
 		},
 	)
-	mux.Handle("/mcp", allowedHostMiddleware(authSrv, authSrv.RequireBearerMiddleware(mcpHandler)))
+	mcpWithCancel := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Propagate the live HTTP request cancellation channel via context value so
+		// tool execution still cancels promptly even when go-sdk detaches req.Context()
+		// for MCP protocol versions older than 2026-07-28.
+		r = r.WithContext(tools.WithHTTPRequestDone(r.Context(), r.Context().Done()))
+		mcpHandler.ServeHTTP(w, r)
+	})
+	mux.Handle("/mcp", allowedHostMiddleware(authSrv, authSrv.RequireBearerMiddleware(mcpWithCancel)))
 
 	// 3. Health check and icon/favicon routes (Host-validated against DNS rebinding).
 	wrapHost := func(h http.Handler) http.Handler {
@@ -694,6 +702,9 @@ function setOffline(isOffline) {
   const rb = document.getElementById('revokeAllBtn');
   pb.disabled = isOffline;
   rb.disabled = isOffline;
+  document.querySelectorAll('#clientsBody button').forEach(btn => {
+    btn.disabled = isOffline;
+  });
   if (isOffline) {
     st.textContent = 'offline';
     st.className = 'status paused';
@@ -731,7 +742,7 @@ function renderClients(clients) {
     return '<tr>' +
       '<td class="c-name">' + esc(label) + '</td>' +
       '<td class="c-src">' + esc(c.source || '-') + '</td>' +
-      '<td class="c-act"><button class="danger" data-cid="' + esc(c.client_id) + '" onclick="revokeClient(this.dataset.cid)">' + actionLabel + '</button></td>' +
+      '<td class="c-act"><button class="danger" data-cid="' + esc(c.client_id) + '"' + (offline ? ' disabled' : '') + ' onclick="revokeClient(this.dataset.cid)">' + actionLabel + '</button></td>' +
     '</tr>';
   }).join('');
 }

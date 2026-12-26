@@ -788,7 +788,7 @@ func resolvePathSymlinks(abs string) (string, error) {
 	current := abs
 	var missing []string
 	for {
-		resolved, resolveErr := filepath.EvalSymlinks(current)
+		resolved, resolveErr := resolveExistingPath(current)
 		if resolveErr == nil {
 			abs = resolved
 			for i := len(missing) - 1; i >= 0; i-- {

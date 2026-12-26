@@ -27,7 +27,7 @@ tunnel:
   ngrok_domain: ""
 
 auth:
-  # Optional directory for OAuth state (oauth_state.dat).
+  # Optional custom state directory for oauth_state.dat and default audit.jsonl (or GEMINI_PC_MCP_DATA_DIR).
   # Empty = default user data directory (%LOCALAPPDATA%\gemini-pc-mcp on Windows or ~/.config/gemini-pc-mcp on Linux).
   data_dir: ""
   # Optional persistent passphrase required on the OAuth consent page.
@@ -58,7 +58,7 @@ policy:
   # Optional path restrictions (empty = unrestricted in "full" profile)
   allowed_paths: []
   denied_paths: []
-  # Audit log path (empty = default %LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl on Windows or ~/.config/gemini-pc-mcp/audit.jsonl on Linux)
+  # Audit log path (empty = audit.jsonl inside auth.data_dir if set, otherwise %LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl on Windows or ~/.config/gemini-pc-mcp/audit.jsonl on Linux)
   audit_log_path: ""
 
 ui:

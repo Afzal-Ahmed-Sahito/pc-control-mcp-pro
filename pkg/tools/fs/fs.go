@@ -654,7 +654,8 @@ func registerList(srv *mcp.Server, deps tools.Dependencies) {
 				}
 				return nil
 			}
-			if err := walker.CheckEntry(p, d.IsDir(), d.Type().IsRegular()); err != nil {
+			isRegularNonSymlink := d.Type().IsRegular() && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0
+			if err := walker.CheckEntry(p, d.IsDir(), isRegularNonSymlink); err != nil {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -797,7 +798,8 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 					return nil
 				}
 			}
-			if err := walker.CheckEntry(p, false, d.Type().IsRegular()); err != nil {
+			isRegularNonSymlink := d.Type().IsRegular() && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0
+			if err := walker.CheckEntry(p, false, isRegularNonSymlink); err != nil {
 				return nil
 			}
 
@@ -1151,13 +1153,13 @@ func copyPath(ctx context.Context, pol *policy.Engine, src, dst string, recursiv
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 			linkInfo, statErr := os.Stat(p)
 			if statErr != nil {
 				return statErr
 			}
 			if linkInfo.IsDir() {
-				// Avoid recursing through directory symlinks during recursive copy.
+				// Avoid recursing through directory symlinks or Windows NTFS junctions during recursive copy.
 				return nil
 			}
 			if !linkInfo.Mode().IsRegular() {
