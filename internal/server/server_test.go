@@ -152,7 +152,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	// Test interactive shell session lifecycle.
 	startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_start",
-		Arguments: map[string]any{"shell": "cmd"},
+		Arguments: map[string]any{"shell": testInteractiveShell()},
 	})
 	if err != nil || startRes.IsError {
 		t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)
@@ -656,6 +656,13 @@ func TestBatchValidationStopOnErrorAndImages(t *testing.T) {
 	}
 }
 
+func testInteractiveShell() string {
+	if runtime.GOOS == "windows" {
+		return "cmd"
+	}
+	return "sh"
+}
+
 func TestShellSessionEarlyReturn(t *testing.T) {
 	ctx := context.Background()
 	session := newTestSession(t, nil)
@@ -664,7 +671,7 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 		t.Helper()
 		startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "shell_session_start",
-			Arguments: map[string]any{"shell": "cmd"},
+			Arguments: map[string]any{"shell": testInteractiveShell()},
 		})
 		if err != nil || startRes.IsError {
 			t.Fatalf("shell_session_start failed: err=%v res=%+v", err, startRes)

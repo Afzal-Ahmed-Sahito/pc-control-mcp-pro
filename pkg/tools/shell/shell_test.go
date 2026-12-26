@@ -388,17 +388,46 @@ func waitForPIDExit(pid int, timeout time.Duration) bool {
 	return !pidAlive(pid)
 }
 
+const helperPIDFileEnv = "GEMINI_PC_MCP_HELPER_PIDFILE"
+
+// TestHelperSleepGrandchild is invoked by grandchild process-tree tests via os.Executable()
+// so tests spawn a fast (<20ms), deterministic grandchild without PowerShell cold-start flakiness.
+func TestHelperSleepGrandchild(t *testing.T) {
+	pidFile := strings.TrimSpace(os.Getenv(helperPIDFileEnv))
+	if pidFile == "" {
+		return
+	}
+	tmp := pidFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, pidFile); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Second)
+}
+
 func grandchildSleepCmd(t *testing.T, pidFile string) string {
 	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
 	if runtime.GOOS == "windows" {
-		script := filepath.Join(filepath.Dir(pidFile), filepath.Base(pidFile)+".ps1")
-		body := "[System.IO.File]::WriteAllText('" + pidFile + "', [string]$PID)\r\nStart-Sleep -Seconds 30\r\n"
+		// Use a tiny .cmd wrapper in the test temp dir and invoke it by bare filename
+		// (with cwd set to filepath.Dir(pidFile)) so neither cmd /C quote escaping nor
+		// spaces in temp/executable paths can ever break execution.
+		script := filepath.Join(filepath.Dir(pidFile), filepath.Base(pidFile)+".cmd")
+		body := "@echo off\r\n" +
+			"set \"" + helperPIDFileEnv + "=" + pidFile + "\"\r\n" +
+			"\"" + exe + "\" \"-test.run=^TestHelperSleepGrandchild$\"\r\n"
 		if err := os.WriteFile(script, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ` + script
+		return "call " + filepath.Base(script)
 	}
-	return `sh -c 'echo $$ > "` + pidFile + `"; exec sleep 30'`
+	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	return helperPIDFileEnv + "=" + q(pidFile) + " " + q(exe) + " -test.run='^TestHelperSleepGrandchild$'"
 }
 
 func TestShellExecProcessTreeKillOnTimeoutAndCancel(t *testing.T) {
@@ -410,6 +439,7 @@ func TestShellExecProcessTreeKillOnTimeoutAndCancel(t *testing.T) {
 	pidFile1 := filepath.Join(dir, "gc_timeout.pid")
 	res := callShellTool(t, sess, "shell_exec", map[string]any{
 		"shell":       fastShellName(),
+		"cwd":         dir,
 		"timeout_sec": 2,
 		"command":     grandchildSleepCmd(t, pidFile1),
 	})
@@ -439,6 +469,7 @@ func TestShellExecProcessTreeKillOnTimeoutAndCancel(t *testing.T) {
 	go func() {
 		doneCh <- callShellTool(t, sess, "shell_exec", map[string]any{
 			"shell":       fastShellName(),
+			"cwd":         dir,
 			"timeout_sec": 20,
 			"command":     grandchildSleepCmd(t, pidFile2),
 		})
@@ -466,7 +497,7 @@ func TestShellSessionCloseKillsGrandchildAndNoGoroutineLeak(t *testing.T) {
 
 	beforeGoroutines := runtime.NumGoroutine()
 
-	startRes := callShellTool(t, sess, "shell_session_start", map[string]any{"shell": fastShellName()})
+	startRes := callShellTool(t, sess, "shell_session_start", map[string]any{"shell": fastShellName(), "cwd": dir})
 	if startRes.IsError {
 		t.Fatalf("shell_session_start failed: %+v", startRes)
 	}
