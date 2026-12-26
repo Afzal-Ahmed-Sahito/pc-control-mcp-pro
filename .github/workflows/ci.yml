@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xclip dbus
-          xvfb-run -a -s "-screen 0 1280x720x24" dbus-run-session -- go test -race -v -count=1 ./...
+          xvfb-run -a -s "-screen 0 1280x720x24 -noreset" dbus-run-session -- go test -race -v -count=1 ./...
       - name: Cross-compile check (all targets and macOS tests)
         env:
           CGO_ENABLED: "0"
