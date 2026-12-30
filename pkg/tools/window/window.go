@@ -61,6 +61,7 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 
 type windowManageInput struct {
 	Handle        uint64  `json:"handle,omitempty" jsonschema:"Window handle (from window_list)"`
+	WindowHandle  uint64  `json:"window_handle,omitempty" jsonschema:"Alias for handle (window handle from window_list)"`
 	TitleContains string  `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name (used if handle is omitted)"`
 	Action        string  `json:"action" jsonschema:"Action: focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, move_to_display, set_opacity, click_through, or no_click_through"`
 	X             int     `json:"x,omitempty" jsonschema:"Target X position (for move_resize)"`
@@ -94,8 +95,12 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 		if in.DisplayIndex != nil {
 			displayIdx = *in.DisplayIndex
 		}
+		handle := in.Handle
+		if handle == 0 {
+			handle = in.WindowHandle
+		}
 		win, err := deps.Platform.ManageWindow(ctx, platform.WindowManageRequest{
-			Handle:        in.Handle,
+			Handle:        handle,
 			TitleContains: in.TitleContains,
 			Action:        in.Action,
 			X:             in.X,
@@ -140,10 +145,12 @@ func registerDesktopManage(srv *mcp.Server, deps tools.Dependencies) {
 
 type windowSendInput struct {
 	Handle        uint64 `json:"handle,omitempty" jsonschema:"Target window handle (from window_list)"`
+	WindowHandle  uint64 `json:"window_handle,omitempty" jsonschema:"Alias for handle (target window handle from window_list)"`
 	TitleContains string `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name"`
 	Action        string `json:"action" jsonschema:"Background input action: click, double_click, right_click, scroll, key_press, or type_text"`
-	X             int    `json:"x,omitempty" jsonschema:"Window client-area X coordinate (for click/scroll)"`
-	Y             int    `json:"y,omitempty" jsonschema:"Window client-area Y coordinate (for click/scroll)"`
+	CoordSpace    string `json:"coord_space,omitempty" jsonschema:"Coordinate space for x/y: client (default, window client-area pixels) or screen/desktop (physical screen coordinates from ui_inspect/desktop_snapshot, auto-converted via ScreenToClient)"`
+	X             int    `json:"x,omitempty" jsonschema:"X coordinate for click/scroll (client-relative by default, or physical screen coordinate when coord_space=screen)"`
+	Y             int    `json:"y,omitempty" jsonschema:"Y coordinate for click/scroll (client-relative by default, or physical screen coordinate when coord_space=screen)"`
 	Delta         int    `json:"delta,omitempty" jsonschema:"Scroll wheel notches (for scroll, default -3)"`
 	Key           string `json:"key,omitempty" jsonschema:"Key name (for key_press)"`
 	Text          string `json:"text,omitempty" jsonschema:"Unicode text to send via WM_CHAR (for type_text)"`
@@ -160,7 +167,8 @@ func registerWindowSend(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Send Background Input to Window",
 		Description: "Send mouse clicks, scrolling, key presses, or Unicode text directly to a background window via Win32 messages WITHOUT focusing it or moving the user's physical mouse cursor.",
 		InputSchema: tools.InputSchemaWithEnums[windowSendInput](map[string][]any{
-			"action": {"click", "double_click", "right_click", "scroll", "key_press", "type_text"},
+			"action":      {"click", "double_click", "right_click", "scroll", "key_press", "type_text"},
+			"coord_space": {"client", "screen", "desktop"},
 		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
@@ -168,10 +176,15 @@ func registerWindowSend(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in windowSendInput) (windowSendOutput, error) {
+		handle := in.Handle
+		if handle == 0 {
+			handle = in.WindowHandle
+		}
 		if err := deps.Platform.SendToWindow(ctx, platform.WindowSendRequest{
-			Handle:        in.Handle,
+			Handle:        handle,
 			TitleContains: in.TitleContains,
 			Action:        in.Action,
+			CoordSpace:    in.CoordSpace,
 			X:             in.X,
 			Y:             in.Y,
 			Delta:         in.Delta,
@@ -227,8 +240,9 @@ type appLaunchOutput struct {
 }
 
 var (
-	uriSchemeRx = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.\-]{1,}):`)
-	winEnvVarRx = regexp.MustCompile(`%[^%\s]+%`)
+	uriSchemeRx  = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.\-]{1,}):`)
+	winEnvVarRx  = regexp.MustCompile(`%[^%\s]+%`)
+	uwpAppTarget = regexp.MustCompile(`(?i)^shell:AppsFolder\\[A-Za-z0-9._!{}\\\-]+$`)
 )
 
 func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
@@ -271,6 +285,13 @@ func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
 					return appLaunchOutput{}, err
 				}
 				target = localPath
+			case "shell":
+				if runtime.GOOS != "windows" || !uwpAppTarget.MatchString(target) || strings.Contains(target, "..") {
+					return appLaunchOutput{}, fmt.Errorf("shell URI target %q is not a valid Windows AppsFolder AppID", target)
+				}
+				if strings.TrimSpace(in.Args) != "" {
+					return appLaunchOutput{}, errors.New("arguments cannot be passed when launching a shell:AppsFolder UWP app")
+				}
 			default:
 				return appLaunchOutput{}, fmt.Errorf("URI scheme %q is not allowed in app_launch", scheme)
 			}

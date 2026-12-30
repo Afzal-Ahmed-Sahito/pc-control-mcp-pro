@@ -21,6 +21,7 @@ var (
 	procChildWindowFromPointEx = user32.NewProc("ChildWindowFromPointEx")
 	procMapWindowPoints        = user32.NewProc("MapWindowPoints")
 	procClientToScreenV2       = user32.NewProc("ClientToScreen")
+	procScreenToClientV2       = user32.NewProc("ScreenToClient")
 )
 
 const (
@@ -89,10 +90,26 @@ func (b *windowsBackend) SendToWindow(ctx context.Context, req WindowSendRequest
 
 	defer b.invalidateUIACache()
 
+	// Optionally convert physical screen coordinates (from ui_inspect / desktop_snapshot)
+	// into window client-area coordinates using Win32 ScreenToClient.
+	inX, inY := req.X, req.Y
+	cs := strings.ToLower(strings.TrimSpace(req.CoordSpace))
+	switch cs {
+	case "", "client":
+	case "screen", "desktop", "physical":
+		pt := cursorPoint{X: int32(inX), Y: int32(inY)}
+		if r, _, _ := procScreenToClientV2.Call(hwnd, uintptr(unsafe.Pointer(&pt))); r == 0 {
+			return fmt.Errorf("ScreenToClient failed for handle %d", hwnd)
+		}
+		inX, inY = int(pt.X), int(pt.Y)
+	default:
+		return fmt.Errorf("unsupported coord_space %q (use client or screen)", req.CoordSpace)
+	}
+
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "click":
-		target, cx, cy := resolveChildAtClient(hwnd, req.X, req.Y)
+		target, cx, cy := resolveChildAtClient(hwnd, inX, inY)
 		lp := makeLParam(cx, cy)
 		procPostMessageW.Call(target, wmLButtonDown, mkLButton, lp)
 		if err := sleepCtx(ctx, 15*time.Millisecond); err != nil {
@@ -102,7 +119,7 @@ func (b *windowsBackend) SendToWindow(ctx context.Context, req WindowSendRequest
 		return nil
 
 	case "double_click":
-		target, cx, cy := resolveChildAtClient(hwnd, req.X, req.Y)
+		target, cx, cy := resolveChildAtClient(hwnd, inX, inY)
 		lp := makeLParam(cx, cy)
 		procPostMessageW.Call(target, wmLButtonDown, mkLButton, lp)
 		procPostMessageW.Call(target, wmLButtonUp, 0, lp)
@@ -114,7 +131,7 @@ func (b *windowsBackend) SendToWindow(ctx context.Context, req WindowSendRequest
 		return nil
 
 	case "right_click":
-		target, cx, cy := resolveChildAtClient(hwnd, req.X, req.Y)
+		target, cx, cy := resolveChildAtClient(hwnd, inX, inY)
 		lp := makeLParam(cx, cy)
 		procPostMessageW.Call(target, wmRButtonDown, mkRButton, lp)
 		if err := sleepCtx(ctx, 15*time.Millisecond); err != nil {
@@ -124,7 +141,7 @@ func (b *windowsBackend) SendToWindow(ctx context.Context, req WindowSendRequest
 		return nil
 
 	case "scroll":
-		target, cx, cy := resolveChildAtClient(hwnd, req.X, req.Y)
+		target, cx, cy := resolveChildAtClient(hwnd, inX, inY)
 		delta := req.Delta
 		if delta == 0 {
 			delta = -3
@@ -221,6 +238,12 @@ func (b *windowsBackend) InspectPixel(ctx context.Context, x, y, w, h int) (*Pix
 	if h > 256 {
 		h = 256
 	}
+	vx, vy, vw, vh := getVirtualScreenBounds()
+	if vw > 0 && vh > 0 {
+		if x < vx || y < vy || x >= vx+vw || y >= vy+vh {
+			return nil, fmt.Errorf("pixel coordinate (%d,%d) is outside virtual desktop bounds (%d,%d,%dx%d)", x, y, vx, vy, vw, vh)
+		}
+	}
 
 	rgba, err := captureGDI(w, h, func(screenDC, memDC uintptr) error {
 		if ok, _, callErr := procBitBlt.Call(
@@ -275,13 +298,13 @@ var iidUIATextPattern = windows.GUID{
 }
 
 const (
-	uiaPatternText              = 10014
-	uiaPropIsTextPatternAvail   = 30040
-	vtblTextPatGetSelection     = 5
-	vtblTextPatDocumentRange    = 7
-	vtblTextRangeGetText        = 12
-	vtblTextRangeArrGetLength   = 3
-	vtblTextRangeArrGetElement  = 4
+	uiaPatternText             = 10014
+	uiaPropIsTextPatternAvail  = 30040
+	vtblTextPatGetSelection    = 5
+	vtblTextPatDocumentRange   = 7
+	vtblTextRangeGetText       = 12
+	vtblTextRangeArrGetLength  = 3
+	vtblTextRangeArrGetElement = 4
 )
 
 // ReadUIText extracts 100% exact text from the target or foreground window using native
@@ -296,6 +319,7 @@ func (b *windowsBackend) ReadUIText(ctx context.Context, opts UIReadTextOptions)
 		maxChars = 100000
 	}
 
+	explicitTarget := opts.WindowHandle != 0
 	hwnd := uintptr(opts.WindowHandle)
 	if hwnd == 0 {
 		hwnd, _, _ = procGetForegroundWindow.Call()
@@ -308,7 +332,7 @@ func (b *windowsBackend) ReadUIText(ctx context.Context, opts UIReadTextOptions)
 	}
 	title := getWindowTitle(hwnd)
 
-	text, method, err := b.comUIA.readText(ctx, hwnd, opts.SelectionOnly, maxChars)
+	text, method, err := b.comUIA.readText(ctx, hwnd, explicitTarget, opts.SelectionOnly, maxChars)
 	if err != nil {
 		return nil, err
 	}
@@ -326,33 +350,42 @@ func (b *windowsBackend) ReadUIText(ctx context.Context, opts UIReadTextOptions)
 	}, nil
 }
 
-func (s *comUIASession) readText(hwnd uintptr, selectionOnly bool, maxChars int) (string, string, error) {
-	// 1. Check the keyboard-focused element first (fast path for active editors, terminals, chats, selection).
-	var focused *comObject
-	hr, _, _ := syscall.SyscallN(
-		s.uia.vtbl[vtblUIAGetFocusedElementBuildCache],
-		uintptr(unsafe.Pointer(s.uia)),
-		uintptr(unsafe.Pointer(s.cacheReqFull)),
-		uintptr(unsafe.Pointer(&focused)),
-	)
-	if !hrFailed(hr) && focused != nil {
-		if txt, ok := extractTextFromPattern(focused, selectionOnly, maxChars); ok && strings.TrimSpace(txt) != "" {
-			comRelease(focused)
-			method := "uia_text_pattern"
-			if selectionOnly {
-				method = "uia_selection"
+func (s *comUIASession) readText(hwnd uintptr, explicitTarget, selectionOnly bool, maxChars int) (string, string, error) {
+	// 1. Check the keyboard-focused element ONLY when no explicit background window_handle was
+	// requested (or when reading current text selection), preventing cross-window text leaks.
+	if !explicitTarget || selectionOnly {
+		var focused *comObject
+		hr, _, _ := syscall.SyscallN(
+			s.uia.vtbl[vtblUIAGetFocusedElementBuildCache],
+			uintptr(unsafe.Pointer(s.uia)),
+			uintptr(unsafe.Pointer(s.cacheReqFull)),
+			uintptr(unsafe.Pointer(&focused)),
+		)
+		if !hrFailed(hr) && focused != nil {
+			if txt, ok := extractTextFromPattern(focused, selectionOnly, maxChars); ok && strings.TrimSpace(txt) != "" {
+				comRelease(focused)
+				method := "uia_text_pattern"
+				if selectionOnly {
+					method = "uia_selection"
+				}
+				return txt, method, nil
 			}
-			return txt, method, nil
+			if !selectionOnly {
+				if txt, ok := extractValueFromPattern(focused); ok && strings.TrimSpace(txt) != "" {
+					comRelease(focused)
+					return txt, "uia_value_pattern", nil
+				}
+			}
+			comRelease(focused)
 		}
-		comRelease(focused)
 	}
 	if selectionOnly {
 		return "", "uia_selection", nil
 	}
 
-	// 2. Search target window for any element exposing TextPattern (Document/Edit/Terminal).
+	// 2. Search target window for elements exposing TextPattern (Notepad, Chrome, VS Code, terminals).
 	var root *comObject
-	hr, _, _ = syscall.SyscallN(
+	hr, _, _ := syscall.SyscallN(
 		s.uia.vtbl[vtblUIAElementFromHandle],
 		uintptr(unsafe.Pointer(s.uia)),
 		hwnd,
@@ -404,6 +437,52 @@ func (s *comUIASession) readText(hwnd uintptr, selectionOnly bool, maxChars int)
 			}
 			if len(parts) > 0 {
 				return strings.Join(parts, "\n\n"), "uia_text_pattern", nil
+			}
+		}
+	}
+
+	// 2b. Search target window for elements exposing ValuePattern (WinForms TextBox, classic Win32 Edit,
+	// ComboBox, address bars) and read full untruncated ValuePattern.CurrentValue!
+	var valPatCond *comObject
+	hr, _, _ = syscall.SyscallN(
+		s.uia.vtbl[vtblUIACreatePropertyCondition],
+		uintptr(unsafe.Pointer(s.uia)),
+		uintptr(uiaPropIsValuePatternAvail),
+		uintptr(unsafe.Pointer(&vTrue)),
+		uintptr(unsafe.Pointer(&valPatCond)),
+	)
+	if !hrFailed(hr) && valPatCond != nil {
+		defer comRelease(valPatCond)
+		var arr *comObject
+		hr, _, _ = syscall.SyscallN(
+			root.vtbl[vtblElemFindAllBuildCache],
+			uintptr(unsafe.Pointer(root)),
+			uiaTreeScopeDescendants,
+			uintptr(unsafe.Pointer(valPatCond)),
+			uintptr(unsafe.Pointer(s.cacheReqFull)),
+			uintptr(unsafe.Pointer(&arr)),
+		)
+		if !hrFailed(hr) && arr != nil {
+			defer comRelease(arr)
+			var length int32
+			_, _, _ = syscall.SyscallN(arr.vtbl[vtblArrGetLength], uintptr(unsafe.Pointer(arr)), uintptr(unsafe.Pointer(&length)))
+			var parts []string
+			totalLen := 0
+			for i := int32(0); i < length && i < 16 && totalLen < maxChars; i++ {
+				var el *comObject
+				if hrE, _, _ := syscall.SyscallN(arr.vtbl[vtblArrGetElement], uintptr(unsafe.Pointer(arr)), uintptr(i), uintptr(unsafe.Pointer(&el))); !hrFailed(hrE) && el != nil {
+					if txt, ok := extractValueFromPattern(el); ok {
+						trimmed := strings.TrimSpace(txt)
+						if trimmed != "" {
+							parts = append(parts, trimmed)
+							totalLen += len(trimmed)
+						}
+					}
+					comRelease(el)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n\n"), "uia_value_pattern", nil
 			}
 		}
 	}
@@ -491,6 +570,20 @@ func extractTextFromPattern(el *comObject, selectionOnly bool, maxChars int) (st
 
 	var bstr *uint16
 	hr, _, _ = syscall.SyscallN(docRange.vtbl[vtblTextRangeGetText], uintptr(unsafe.Pointer(docRange)), uintptr(int32(maxChars)), uintptr(unsafe.Pointer(&bstr)))
+	if hrFailed(hr) {
+		return "", false
+	}
+	return readAndFreeBSTR(bstr), true
+}
+
+func extractValueFromPattern(el *comObject) (string, bool) {
+	pat, err := getCurrentPatternAs(el, uiaPatternValue, &iidUIAValuePattern)
+	if err != nil || pat == nil {
+		return "", false
+	}
+	defer comRelease(pat)
+	var bstr *uint16
+	hr, _, _ := syscall.SyscallN(pat.vtbl[vtblValuePatternGetCurrentValue], uintptr(unsafe.Pointer(pat)), uintptr(unsafe.Pointer(&bstr)))
 	if hrFailed(hr) {
 		return "", false
 	}

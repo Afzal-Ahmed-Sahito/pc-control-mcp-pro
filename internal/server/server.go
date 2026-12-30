@@ -29,7 +29,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "2.0.1"
+var Version = "2.1.0"
 
 func init() {
 	info, ok := debug.ReadBuildInfo()
@@ -65,7 +65,7 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 		WebsiteURL:  "https://github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Supercharged Windows & Linux/X11 PC Control MCP server (pc-control-mcp-pro v2.0.1, 54 tools). Start GUI workflows with desktop_snapshot (parallel 1-call windows + Set-of-Mark screenshot + focused control + cursor) and click by mark_id via ui_click/ui_action/gui_batch. Use paste_text for instant ~40ms clipboard-preserving text entry. Use ui_read_text for exact zero-OCR window text reading on Windows. Use window_send to click/type into background Win32 windows without stealing focus. Use ui_click(near_text=..., scroll_to_find=true) for disambiguated/offscreen controls, ocr_click for non-UIA apps, image_click for unlabeled icons, screen_capture(diff_only=true) to save tokens, wait_for instead of sleeps, plus app_list, file_search_fast, system_monitor, audio_mixer, pixel_inspect, registry_read, clipboard_history, and macro_save/macro_run.",
+		Instructions: "Supercharged Windows & Linux/X11 PC Control MCP server (pc-control-mcp-pro v2.1.0, 54 tools). Start GUI workflows with desktop_snapshot (parallel 1-call windows + Set-of-Mark screenshot + focused control + cursor) and click by mark_id via ui_click/ui_action/gui_batch. Use paste_text for instant ~40ms clipboard-preserving text entry. Use ui_read_text for exact untruncated zero-OCR window text reading (TextPattern + ValuePattern). Use window_send (supports coord_space=screen or client) to click/type into background Win32 windows without stealing focus. Use screen_capture(window_handle=...) for occluded background window capture (PrintWindow). Use ui_click(near_text=..., scroll_to_find=true) for disambiguated/offscreen controls, gui_batch assert_ui/assert_ocr for mid-batch verification, ocr_click for non-UIA apps, image_click for unlabeled icons, screen_capture(diff_only=true) to save tokens, wait_for instead of sleeps, plus app_list (with UWP shell:AppsFolder launch support), file_search_fast, system_monitor, audio_mixer (master + per-app volume %), pixel_inspect, registry_read, clipboard_history, and macro_save/macro_run.",
 		// Tools and resources are static for the lifetime of the server, so clients that support
 		// MCP list caching can avoid refetching them while the daemon runs.
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {

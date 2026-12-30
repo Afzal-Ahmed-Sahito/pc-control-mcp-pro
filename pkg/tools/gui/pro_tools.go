@@ -422,11 +422,15 @@ func registerWaitFor(srv *mcp.Server, deps tools.Dependencies, state *captureSta
 
 		switch cond {
 		case "ui_element":
-			if strings.TrimSpace(in.Name) == "" {
+			targetName := strings.TrimSpace(in.Name)
+			if targetName == "" {
+				targetName = strings.TrimSpace(in.Text)
+			}
+			if targetName == "" {
 				return waitForOutput{}, errors.New("name is required for condition=ui_element")
 			}
 			for {
-				el, err := findUIElementFresh(waitCtx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+				el, err := findUIElementFresh(waitCtx, deps.Platform, in.WindowHandle, targetName, in.ControlType)
 				if in.Disappear {
 					if err != nil {
 						if ctx.Err() != nil {
@@ -443,11 +447,18 @@ func registerWaitFor(srv *mcp.Server, deps tools.Dependencies, state *captureSta
 			}
 
 		case "window":
-			if strings.TrimSpace(in.TitleContains) == "" {
+			titleQ := strings.TrimSpace(in.TitleContains)
+			if titleQ == "" {
+				titleQ = strings.TrimSpace(in.Text)
+			}
+			if titleQ == "" {
+				titleQ = strings.TrimSpace(in.Name)
+			}
+			if titleQ == "" {
 				return waitForOutput{}, errors.New("title_contains is required for condition=window")
 			}
 			for {
-				wins, err := deps.Platform.ListWindows(waitCtx, in.TitleContains)
+				wins, err := deps.Platform.ListWindows(waitCtx, titleQ)
 				if err != nil && ctx.Err() != nil {
 					return waitForOutput{}, ctx.Err()
 				}

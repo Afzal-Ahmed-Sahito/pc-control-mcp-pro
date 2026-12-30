@@ -256,6 +256,12 @@ func (b *windowsBackend) Warmup() {
 			b.uia.warmup()
 		}
 	}()
+	// Pre-populate installed apps cache in the background so the first app_list call is instant.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, _ = b.ListInstalledApps(ctx, "", 1)
+	}()
 }
 
 // InitDPI enables Per-Monitor DPI Awareness v2 (with older-Windows fallbacks)

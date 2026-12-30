@@ -113,6 +113,9 @@ func registerPasteText(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in pasteTextInput) (pasteTextOutput, error) {
+		if in.Text == "" {
+			return pasteTextOutput{}, errors.New("text is required")
+		}
 		restored, err := executePasteText(ctx, deps.Platform, in.Text, in.PlainPaste, in.PressEnter, in.KeepInClipboard)
 		if err != nil {
 			return pasteTextOutput{}, err

@@ -115,17 +115,17 @@ func registerClipboardHistory(srv *mcp.Server, deps tools.Dependencies) {
 // --- Audio Mixer ---
 
 type audioMixerInput struct {
-	Action  string `json:"action,omitempty" jsonschema:"Action: list (default), set_volume (master 0-100), mute, unmute, or toggle_mute"`
-	Process string `json:"process,omitempty" jsonschema:"Optional app/process substring (e.g. chrome, spotify, discord) to mute/unmute just that app; omit to control system master audio"`
-	PID     uint32 `json:"pid,omitempty" jsonschema:"Optional exact process ID to mute/unmute"`
-	Volume  *int   `json:"volume,omitempty" jsonschema:"Master volume percentage 0-100 (required when action=set_volume)"`
+	Action  string `json:"action,omitempty" jsonschema:"Action: list (default), set_volume (master or per-app 0-100), mute, unmute, or toggle_mute"`
+	Process string `json:"process,omitempty" jsonschema:"Optional app/process substring (e.g. chrome, spotify, discord) to control just that app; omit to control system master audio"`
+	PID     uint32 `json:"pid,omitempty" jsonschema:"Optional exact process ID to control"`
+	Volume  *int   `json:"volume,omitempty" jsonschema:"Volume percentage 0-100 for system master or targeted app (required when action=set_volume)"`
 }
 
 func registerAudioMixer(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "audio_mixer",
 		Title:       "Per-App Volume Mixer & Master Audio",
-		Description: "Inspect master volume and every app currently using audio (with PID, volume %, muted state, and active/inactive state), set exact system master volume (0-100%), or mute/unmute/toggle system audio or any individual application (e.g. mute only Chrome or Discord).",
+		Description: "Inspect master volume and every app currently using audio (with PID, volume %, muted state, and active/inactive state), set exact master OR per-app volume (0-100%), or mute/unmute/toggle system audio or any individual application (e.g. set Chrome to 30% or mute Discord).",
 		InputSchema: tools.InputSchemaWithEnums[audioMixerInput](map[string][]any{
 			"action": {"list", "set_volume", "mute", "unmute", "toggle_mute"},
 		}),

@@ -690,7 +690,7 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type batchStep struct {
-	Type          string           `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
+	Type          string           `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, assert_ui, ocr_click, ocr_wait, assert_ocr, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
 	X             int              `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
 	Y             int              `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
 	EndX          int              `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
@@ -734,7 +734,7 @@ type guiBatchInput struct {
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
-const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
+const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, assert_ui, ocr_click, ocr_wait, assert_ocr, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
 
 func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 	for idx, step := range actions {
@@ -772,11 +772,11 @@ func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 			if step.MarkID <= 0 && strings.TrimSpace(step.Name) == "" {
 				return fmt.Errorf("step %d (ui_action): element name or mark_id is required", idx+1)
 			}
-		case "ui_wait":
+		case "ui_wait", "assert_ui":
 			if strings.TrimSpace(step.Name) == "" {
-				return fmt.Errorf("step %d (ui_wait): element name is required", idx+1)
+				return fmt.Errorf("step %d (%s): element name is required", idx+1, kind)
 			}
-		case "ocr_click", "ocr_wait":
+		case "ocr_click", "ocr_wait", "assert_ocr":
 			if strings.TrimSpace(step.Text) == "" {
 				return fmt.Errorf("step %d (%s): text is required", idx+1, kind)
 			}
@@ -1054,6 +1054,33 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					Y:      match.CenterY,
 				}); err != nil {
 					return nil, fmt.Errorf("step %d (ocr_click %q): %w", idx+1, step.Text, err)
+				}
+			case "assert_ui":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (assert_ui %s)", clientLabel, idx+1, len(in.Actions), step.Name))
+				}
+				if _, err := findUIElementFresh(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType); err != nil {
+					return nil, fmt.Errorf("step %d (assert_ui %q): assertion failed: %w", idx+1, step.Name, err)
+				}
+			case "assert_ocr":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (assert_ocr %s)", clientLabel, idx+1, len(in.Actions), step.Text))
+				}
+				capRes, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
+					DisplayIndex: -2,
+					WindowHandle: step.WindowHandle,
+					MaxWidth:     1600,
+					Quality:      80,
+				})
+				if err != nil {
+					return nil, fmt.Errorf("step %d (assert_ocr %q): %w", idx+1, step.Text, err)
+				}
+				ocrRes, err := deps.Platform.RecognizeOCR(ctx, capRes.JPEG, capRes.OriginX, capRes.OriginY, capRes.ScaleX, capRes.ScaleY)
+				if err != nil {
+					return nil, fmt.Errorf("step %d (assert_ocr %q): %w", idx+1, step.Text, err)
+				}
+				if _, ok := matchOCRPhrase(ocrRes.Words, step.Text, 1); !ok {
+					return nil, fmt.Errorf("step %d (assert_ocr %q): assertion failed: text not visible on screen", idx+1, step.Text)
 				}
 			case "ocr_wait":
 				if deps.OnActivity != nil {
@@ -1528,8 +1555,10 @@ func findUIElementOpts(ctx context.Context, plat platform.Platform, hwnd uint64,
 				score += 100
 			} else if strings.HasPrefix(nLow, target) || strings.HasPrefix(aLow, target) {
 				score += 50
-			} else {
+			} else if strings.Contains(nLow, target) || strings.Contains(aLow, target) {
 				score += 10
+			} else {
+				continue
 			}
 			if el.Enabled {
 				score += 20

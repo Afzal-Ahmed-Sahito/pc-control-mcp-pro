@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -100,7 +103,7 @@ func readAndFreeCoTaskStr(ptr *uint16) string {
 }
 
 // AudioMixer inspects or mutates Windows master volume/mute and per-application audio sessions.
-func (b *windowsBackend) AudioMixer(_ context.Context, req AudioMixerRequest) (*AudioMixerState, error) {
+func (b *windowsBackend) AudioMixer(ctx context.Context, req AudioMixerRequest) (*AudioMixerState, error) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
 		action = "list"
@@ -165,6 +168,7 @@ func (b *windowsBackend) AudioMixer(_ context.Context, req AudioMixerRequest) (*
 	targetApp := req.PID != 0 || strings.TrimSpace(req.Process) != ""
 	procFilter := strings.ToLower(strings.TrimSpace(req.Process))
 	matched := 0
+	var matchedPIDs []uint32
 
 	// Apply master audio mutation when no specific app/PID is targeted.
 	if !targetApp && action != "list" {
@@ -281,8 +285,7 @@ func (b *windowsBackend) AudioMixer(_ context.Context, req AudioMixerRequest) (*
 						_, _, _ = syscall.SyscallN(sav.vtbl[vtblSAVolSetMute], uintptr(unsafe.Pointer(sav)), next, 0)
 						matched++
 					case "set_volume":
-						// Per-app float32 scalar volume requires XMM register passing; handled cleanly via SetMute(0) if >0
-						// or delegated to setAppSessionVolumePS below after COM iteration.
+						matchedPIDs = append(matchedPIDs, pid)
 						matched++
 					}
 				}
@@ -310,11 +313,19 @@ func (b *windowsBackend) AudioMixer(_ context.Context, req AudioMixerRequest) (*
 		}
 	}
 
-	if targetApp && action == "set_volume" && matched > 0 {
-		// Note: per-app mute/unmute/toggle_mute and master volume/mute are pure-Go COM.
-		// If volume == 0, mute the target app cleanly; otherwise report clear guidance.
-		if req.Volume == 0 {
-			_, _ = b.AudioMixer(context.Background(), AudioMixerRequest{Action: "mute", Process: req.Process, PID: req.PID})
+	if targetApp && action == "set_volume" && len(matchedPIDs) > 0 {
+		if err := setAppSessionVolume(ctx, matchedPIDs, req.Volume); err != nil {
+			return nil, fmt.Errorf("set per-app volume: %w", err)
+		}
+		// Refresh session volumes in the returned snapshot so callers see the exact updated percentage.
+		pidSet := make(map[uint32]struct{}, len(matchedPIDs))
+		for _, p := range matchedPIDs {
+			pidSet[p] = struct{}{}
+		}
+		for i := range sessions {
+			if _, ok := pidSet[sessions[i].PID]; ok {
+				sessions[i].Volume = req.Volume
+			}
 		}
 	}
 
@@ -365,6 +376,128 @@ func setMasterVolumeBySteps(epVol *comObject, targetPct int) error {
 			break
 		}
 		curStep--
+	}
+	return nil
+}
+
+const setAppVolumePS = `
+$ErrorActionPreference = 'Stop'
+$pids = @($env:PC_AUDIO_PIDS.Split(',') | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [uint32]$_ })
+$level = [single]([double]$env:PC_AUDIO_VOL / 100.0)
+if ($level -lt 0.0) { $level = 0.0 }
+if ($level -gt 1.0) { $level = 1.0 }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PcAudioVol {
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumerator {}
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator {
+        int NotImpl1();
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice {
+        [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+    }
+
+    [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionManager2 {
+        int NotImpl1(); int NotImpl2();
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
+    }
+
+    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionEnumerator {
+        [PreserveSig] int GetCount(out int SessionCount);
+        [PreserveSig] int GetSession(int SessionCount, out IAudioSessionControl Session);
+    }
+
+    [Guid("F4B1A599-7266-4319-A8CA-E70ACB11E8CD"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionControl {}
+
+    [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionControl2 {
+        int N1(); int N2(); int N3(); int N4(); int N5(); int N6(); int N7(); int N8(); int N9();
+        int N10(); int N11();
+        [PreserveSig] int GetProcessId(out uint pRetVal);
+    }
+
+    [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISimpleAudioVolume {
+        [PreserveSig] int SetMasterVolume(float fLevel, ref Guid EventContext);
+    }
+
+    public static int SetForPids(uint[] targetPids, float level) {
+        var enumObj = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+        IMMDevice dev;
+        Marshal.ThrowExceptionForHR(enumObj.GetDefaultAudioEndpoint(0, 1, out dev));
+        Guid iid = typeof(IAudioSessionManager2).GUID;
+        object mgrObj;
+        Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out mgrObj));
+        var mgr = (IAudioSessionManager2)mgrObj;
+        IAudioSessionEnumerator sessEnum;
+        Marshal.ThrowExceptionForHR(mgr.GetSessionEnumerator(out sessEnum));
+        int count;
+        Marshal.ThrowExceptionForHR(sessEnum.GetCount(out count));
+        int updated = 0;
+        Guid ctx = Guid.Empty;
+        for (int i = 0; i < count; i++) {
+            IAudioSessionControl ctl;
+            if (sessEnum.GetSession(i, out ctl) != 0 || ctl == null) continue;
+            var ctl2 = ctl as IAudioSessionControl2;
+            var sav = ctl as ISimpleAudioVolume;
+            if (ctl2 == null || sav == null) continue;
+            uint pid;
+            if (ctl2.GetProcessId(out pid) != 0) continue;
+            if (Array.IndexOf(targetPids, pid) >= 0) {
+                Marshal.ThrowExceptionForHR(sav.SetMasterVolume(level, ref ctx));
+                updated++;
+            }
+        }
+        return updated;
+    }
+}
+'@
+
+[void][PcAudioVol]::SetForPids($pids, $level)
+`
+
+func setAppSessionVolume(ctx context.Context, pids []uint32, volumePct int) error {
+	if len(pids) == 0 {
+		return nil
+	}
+	parts := make([]string, len(pids))
+	for i, p := range pids {
+		parts[i] = strconv.FormatUint(uint64(p), 10)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := newHiddenPowerShellCommand(cmdCtx, setAppVolumePS)
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, "PC_AUDIO_PIDS") || strings.EqualFold(k, "PC_AUDIO_VOL") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"PC_AUDIO_PIDS="+strings.Join(parts, ","),
+		fmt.Sprintf("PC_AUDIO_VOL=%d", volumePct),
+	)
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
 	}
 	return nil
 }

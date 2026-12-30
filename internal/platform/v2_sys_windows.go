@@ -118,9 +118,10 @@ func readRegValueAny(k registry.Key, name string) (any, error) {
 }
 
 var installedAppsCache = struct {
-	mu   sync.Mutex
-	apps []InstalledApp
-	at   time.Time
+	mu      sync.Mutex
+	apps    []InstalledApp
+	hasUWP  bool
+	at      time.Time
 }{}
 
 // ListInstalledApps discovers installed desktop shortcuts, Uninstall registry apps, and
@@ -133,21 +134,22 @@ func (b *windowsBackend) ListInstalledApps(ctx context.Context, filter string, l
 		limit = 300
 	}
 
-	const appCacheTTL = 60 * time.Second
+	const appCacheTTL = 5 * time.Minute
 	installedAppsCache.mu.Lock()
 	var all []InstalledApp
-	if len(installedAppsCache.apps) > 0 && time.Since(installedAppsCache.at) < appCacheTTL {
+	if len(installedAppsCache.apps) > 0 && installedAppsCache.hasUWP && time.Since(installedAppsCache.at) < appCacheTTL {
+		all = installedAppsCache.apps
+	} else {
+		// Hold lock during collection so concurrent Warmup() and caller share one collection instead of racing.
+		collected, hasUWP := collectInstalledApps(ctx)
+		if len(collected) > 0 {
+			installedAppsCache.apps = collected
+			installedAppsCache.hasUWP = hasUWP
+			installedAppsCache.at = time.Now()
+		}
 		all = installedAppsCache.apps
 	}
 	installedAppsCache.mu.Unlock()
-
-	if all == nil {
-		all = collectInstalledApps(ctx)
-		installedAppsCache.mu.Lock()
-		installedAppsCache.apps = all
-		installedAppsCache.at = time.Now()
-		installedAppsCache.mu.Unlock()
-	}
 
 	filterLow := strings.ToLower(strings.TrimSpace(filter))
 	out := make([]InstalledApp, 0, min(len(all), limit))
@@ -166,8 +168,9 @@ func (b *windowsBackend) ListInstalledApps(ctx context.Context, filter string, l
 	return out, nil
 }
 
-func collectInstalledApps(ctx context.Context) []InstalledApp {
+func collectInstalledApps(ctx context.Context) ([]InstalledApp, bool) {
 	seen := make(map[string]InstalledApp, 128)
+	hasUWP := false
 	add := func(app InstalledApp) {
 		key := strings.ToLower(strings.TrimSpace(app.Name))
 		if key == "" || app.LaunchTarget == "" {
@@ -179,8 +182,8 @@ func collectInstalledApps(ctx context.Context) []InstalledApp {
 	}
 
 	// 1. Get-StartApps covers BOTH classic Start Menu desktop apps and Microsoft Store (UWP) apps
-	//    with exact AppIDs launchable via explorer.exe shell:AppsFolder\<AppID>.
-	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	//    with exact AppIDs launchable via shell:AppsFolder\<AppID>.
+	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	const psStartApps = `Get-StartApps | ForEach-Object { [PSCustomObject]@{ name = $_.Name; id = $_.AppID } } | ConvertTo-Json -Compress`
 	cmd := newHiddenPowerShellCommand(cmdCtx, psStartApps)
@@ -193,7 +196,8 @@ func collectInstalledApps(ctx context.Context) []InstalledApp {
 			Name string `json:"name"`
 			ID   string `json:"id"`
 		}
-		if json.Unmarshal([]byte(trimmed), &rows) == nil {
+		if json.Unmarshal([]byte(trimmed), &rows) == nil && len(rows) > 0 {
+			hasUWP = true
 			for _, r := range rows {
 				if strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.ID) == "" {
 					continue
@@ -296,7 +300,7 @@ func collectInstalledApps(ctx context.Context) []InstalledApp {
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
-	return out
+	return out, hasUWP
 }
 
 func extractExeFromDisplayIcon(raw string) string {

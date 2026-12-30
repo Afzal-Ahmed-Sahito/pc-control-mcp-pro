@@ -504,6 +504,7 @@ type comUIAReq struct {
 	pointY          int
 	hasPoint        bool
 	focusedOnly     bool
+	explicitTarget  bool
 	selectionOnly   bool
 	maxChars        int
 	actionReq       UIActionRequest
@@ -673,12 +674,13 @@ func (w *comUIAWorker) performAction(ctx context.Context, hwnd uintptr, req UIAc
 	return res.actionRes, nil
 }
 
-func (w *comUIAWorker) readText(ctx context.Context, hwnd uintptr, selectionOnly bool, maxChars int) (string, string, error) {
+func (w *comUIAWorker) readText(ctx context.Context, hwnd uintptr, explicitTarget, selectionOnly bool, maxChars int) (string, string, error) {
 	res, err := w.dispatch(ctx, comUIAReq{
-		kind:          comUIAReqReadText,
-		hwnd:          hwnd,
-		selectionOnly: selectionOnly,
-		maxChars:      maxChars,
+		kind:           comUIAReqReadText,
+		hwnd:           hwnd,
+		explicitTarget: explicitTarget,
+		selectionOnly:  selectionOnly,
+		maxChars:       maxChars,
 	})
 	if err != nil {
 		return "", "", err
@@ -1373,7 +1375,7 @@ func (w *comUIAWorker) runLoop(reqCh <-chan comUIAReq, stopCh <-chan struct{}, d
 				actRes, aErr := sess.performAction(req.hwnd, req.actionReq)
 				req.resCh <- comUIARes{actionRes: actRes, err: aErr}
 			case comUIAReqReadText:
-				txt, method, tErr := sess.readText(req.hwnd, req.selectionOnly, req.maxChars)
+				txt, method, tErr := sess.readText(req.hwnd, req.explicitTarget, req.selectionOnly, req.maxChars)
 				req.resCh <- comUIARes{text: txt, textMethod: method, err: tErr}
 			default:
 				elems, qErr := sess.inspect(req)

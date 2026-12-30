@@ -47,6 +47,8 @@ func findUIElementSmart(ctx context.Context, plat platform.Platform, opts smartF
 	}
 
 	var lastErr error
+	var lastFound *platform.UIElement
+	triedScrollIntoView := false
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
 			return platform.UIElement{}, ctx.Err()
@@ -54,14 +56,45 @@ func findUIElementSmart(ctx context.Context, plat platform.Platform, opts smartF
 		bypass := opts.BypassCache || attempt > 0
 		el, err := findUIElementOnceSmart(ctx, plat, opts.WindowHandle, target, opts.ControlType, opts.NearText, opts.Occurrence, bypass)
 		if err == nil {
-			return el, nil
+			if !opts.ScrollToFind || isElementVisiblyHittable(ctx, plat, el) {
+				return el, nil
+			}
+			cp := el
+			lastFound = &cp
+			// Element exists in the accessibility tree but is clipped/offscreen behind a scroll viewport.
+			if !triedScrollIntoView {
+				triedScrollIntoView = true
+				if _, sErr := plat.UIAction(ctx, platform.UIActionRequest{
+					WindowHandle: opts.WindowHandle,
+					Name:         el.Name,
+					ControlType:  el.ControlType,
+					Action:       "scroll_into_view",
+				}); sErr == nil {
+					if refreshed, rErr := findUIElementOnceSmart(ctx, plat, opts.WindowHandle, target, opts.ControlType, opts.NearText, opts.Occurrence, true); rErr == nil {
+						if isElementVisiblyHittable(ctx, plat, refreshed) {
+							return refreshed, nil
+						}
+						cp2 := refreshed
+						lastFound = &cp2
+					}
+				}
+			}
+			lastErr = fmt.Errorf("element %q found at (%d,%d) but is clipped/offscreen", el.Name, el.CenterX, el.CenterY)
+		} else {
+			lastErr = err
 		}
-		lastErr = err
+
 		if attempt < attempts-1 {
-			// Scroll down in the active/target window and wait briefly for layout to update.
+			scrollX, scrollY := resolveScrollPoint(ctx, plat, opts.WindowHandle, lastFound)
+			delta := -6
+			if lastFound != nil && scrollY > 0 && lastFound.CenterY < scrollY-40 {
+				delta = 6
+			}
 			if mErr := plat.MouseAction(ctx, platform.MouseActionRequest{
 				Action: "scroll",
-				Delta:  -5,
+				X:      scrollX,
+				Y:      scrollY,
+				Delta:  delta,
 			}); mErr != nil {
 				return platform.UIElement{}, lastErr
 			}
@@ -74,7 +107,90 @@ func findUIElementSmart(ctx context.Context, plat platform.Platform, opts smartF
 			}
 		}
 	}
+	if lastFound != nil {
+		return *lastFound, nil
+	}
 	return platform.UIElement{}, lastErr
+}
+
+// isElementVisiblyHittable checks via ElementFromPoint whether clicking (el.CenterX, el.CenterY)
+// actually hits el (or a child inside el's bounds) rather than a covering container or background.
+func isElementVisiblyHittable(ctx context.Context, plat platform.Platform, el platform.UIElement) bool {
+	if el.Width <= 0 || el.Height <= 0 {
+		return false
+	}
+	hits, _, err := plat.InspectUI(ctx, platform.UIInspectOptions{
+		PointX:      el.CenterX,
+		PointY:      el.CenterY,
+		HasPoint:    true,
+		BypassCache: true,
+	})
+	if err != nil || len(hits) == 0 {
+		// Platform/mock does not support ElementFromPoint; assume hittable.
+		return true
+	}
+	h := hits[0]
+	if el.AutomationID != "" && h.AutomationID != "" && strings.EqualFold(el.AutomationID, h.AutomationID) {
+		return true
+	}
+	if el.Name != "" && h.Name != "" && strings.EqualFold(strings.TrimSpace(el.Name), strings.TrimSpace(h.Name)) {
+		return true
+	}
+	// Accept if hit element is a child visually nested inside el's bounding box.
+	if h.Width > 0 && h.Height > 0 &&
+		h.X >= el.X-2 && h.Y >= el.Y-2 &&
+		h.X+h.Width <= el.X+el.Width+2 && h.Y+h.Height <= el.Y+el.Height+2 {
+		return true
+	}
+	return false
+}
+
+// resolveScrollPoint picks an interior coordinate inside the scrollable container closest
+// to targetEl (adjacent to its vertical ScrollBar when present) or the center of the target window.
+func resolveScrollPoint(ctx context.Context, plat platform.Platform, hwnd uint64, targetEl *platform.UIElement) (int, int) {
+	if elems, _, err := plat.InspectUI(ctx, platform.UIInspectOptions{
+		WindowHandle:    hwnd,
+		MaxElements:     150,
+		InteractiveOnly: false,
+	}); err == nil {
+		var bestSB *platform.UIElement
+		bestDist := math.MaxFloat64
+		for i := range elems {
+			e := &elems[i]
+			if strings.EqualFold(e.ControlType, "ScrollBar") && e.Height > e.Width && e.Height >= 40 {
+				if targetEl == nil {
+					bestSB = e
+					break
+				}
+				// Prefer the vertical scrollbar closest to the clipped target element (and to its right).
+				d := math.Hypot(float64(e.CenterX-targetEl.CenterX), float64(e.CenterY-targetEl.CenterY))
+				if e.X < targetEl.X-20 {
+					d += 2000 // penalize scrollbars in a different column to the left
+				}
+				if d < bestDist {
+					bestDist = d
+					bestSB = e
+				}
+			}
+		}
+		if bestSB != nil {
+			sx := bestSB.X - 60
+			if sx < 4 {
+				sx = bestSB.CenterX
+			}
+			return sx, bestSB.CenterY
+		}
+	}
+	if wins, err := plat.ListWindows(ctx, ""); err == nil {
+		for _, w := range wins {
+			if (hwnd != 0 && w.Handle == hwnd) || (hwnd == 0 && w.Active) {
+				if w.Width > 20 && w.Height > 20 {
+					return w.X + w.Width/2, w.Y + w.Height/2
+				}
+			}
+		}
+	}
+	return 0, 0
 }
 
 func findUIElementOnceSmart(

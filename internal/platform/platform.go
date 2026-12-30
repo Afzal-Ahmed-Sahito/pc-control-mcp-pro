@@ -228,8 +228,9 @@ type WindowSendRequest struct {
 	Handle        uint64
 	TitleContains string
 	Action        string // click, double_click, right_click, scroll, key_press, type_text
-	X             int    // window client-area X coordinate (for click/scroll)
-	Y             int    // window client-area Y coordinate (for click/scroll)
+	CoordSpace    string // client (default) or screen/desktop (converted via ScreenToClient)
+	X             int    // X coordinate (client-relative by default, or screen physical when coord_space=screen)
+	Y             int    // Y coordinate (client-relative by default, or screen physical when coord_space=screen)
 	Delta         int    // wheel notches (for scroll)
 	Key           string // key name (for key_press)
 	Text          string // exact Unicode text (for type_text via WM_CHAR)

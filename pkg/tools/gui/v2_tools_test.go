@@ -64,6 +64,14 @@ func (m *v2MockPlatform) InspectUI(_ context.Context, opts platform.UIInspectOpt
 	if m.scrollHits > 0 {
 		out = append(out, platform.UIElement{Name: "Deep Footer Button", ControlType: "Button", X: 100, Y: 500, Width: 120, Height: 32, CenterX: 160, CenterY: 516, Enabled: true})
 	}
+	if opts.HasPoint {
+		for _, el := range out {
+			if opts.PointX >= el.X && opts.PointX <= el.X+el.Width && opts.PointY >= el.Y && opts.PointY <= el.Y+el.Height {
+				return []platform.UIElement{el}, "V2App", nil
+			}
+		}
+		return nil, "V2App", nil
+	}
 	return out, "V2App", nil
 }
 
@@ -175,5 +183,35 @@ func TestV2PasteTextDesktopSnapshotSmartFindAndReadText(t *testing.T) {
 	pxRes, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "pixel_inspect", Arguments: map[string]any{"x": 50, "y": 50}})
 	if err != nil || pxRes.IsError {
 		t.Fatalf("pixel_inspect failed: %v", err)
+	}
+
+	// 7. paste_text rejects empty string
+	emptyPaste, emptyErr := sess.CallTool(ctx, &mcp.CallToolParams{Name: "paste_text", Arguments: map[string]any{"text": ""}})
+	if emptyErr == nil && (emptyPaste == nil || !emptyPaste.IsError) {
+		t.Fatalf("expected empty paste_text to return an error")
+	}
+
+	// 8. gui_batch assert_ui passes when element exists and fails cleanly when missing
+	okBatch, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gui_batch",
+		Arguments: map[string]any{
+			"actions": []map[string]any{
+				{"type": "assert_ui", "name": "Settings"},
+			},
+		},
+	})
+	if err != nil || okBatch.IsError {
+		t.Fatalf("gui_batch assert_ui(Settings) failed: err=%v res=%+v", err, okBatch)
+	}
+	failBatch, failErr := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gui_batch",
+		Arguments: map[string]any{
+			"actions": []map[string]any{
+				{"type": "assert_ui", "name": "Nonexistent Dialog"},
+			},
+		},
+	})
+	if failErr == nil && (failBatch == nil || !failBatch.IsError) {
+		t.Fatalf("expected gui_batch assert_ui(Nonexistent) to fail")
 	}
 }
