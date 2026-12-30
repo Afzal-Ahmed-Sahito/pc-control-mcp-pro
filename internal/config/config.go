@@ -35,16 +35,25 @@ type Config struct {
 	UI     UIConfig     `yaml:"ui"`
 }
 
-// UIConfig configures optional desktop overlay, system tray, and smooth mouse animation.
+// UIConfig configures optional desktop overlay, system tray, smooth mouse animation, and human auto-yield.
 type UIConfig struct {
 	OverlayEnabled       *bool  `yaml:"overlay_enabled"`
 	OverlayMode          string `yaml:"overlay_mode"` // "gui" (default) or "all"
 	HideOverlayInCapture bool   `yaml:"hide_overlay_in_capture"`
 	SmoothMouse          *bool  `yaml:"smooth_mouse"`
+	HumanAutoYield       *bool  `yaml:"human_auto_yield"`
 	TrayEnabled          *bool  `yaml:"tray_enabled"`
 	BorderColor          string `yaml:"border_color"`
 	BorderThickness      int    `yaml:"border_thickness"`
 	IdleHideSec          int    `yaml:"idle_hide_sec"`
+}
+
+// HumanAutoYieldActive returns whether manual physical mouse movement pauses AI input (defaults false).
+func (u UIConfig) HumanAutoYieldActive() bool {
+	if u.HumanAutoYield == nil {
+		return false
+	}
+	return *u.HumanAutoYield
 }
 
 // TrayActive returns whether the system tray icon is enabled (defaults false unless --tray or config).
@@ -289,6 +298,8 @@ ui:
   hide_overlay_in_capture: false
   # Smoothly animate mouse movement instead of teleporting the cursor
   smooth_mouse: true
+  # Automatically yield control if the user physically moves the mouse during AI input
+  human_auto_yield: false
   # Show a Windows system tray icon in the taskbar (or pass --tray)
   tray_enabled: false
   # Hex color for the glowing inset border (default cobalt blue)

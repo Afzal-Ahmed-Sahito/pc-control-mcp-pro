@@ -499,7 +499,8 @@ func sanitizeJSONControlChars(s string) string {
 }
 
 // InspectUI inspects the Windows UI Automation accessibility tree for the foreground or target window.
-// Uses the native in-process COM UIA client first (~5-15ms), with automatic fallback to the warm PowerShell worker.
+// Uses the native in-process COM UIA client first (~5-15ms) with short-TTL caching (600ms,
+// invalidated automatically on any input/window mutation), falling back to the warm PowerShell worker.
 func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error) {
 	maxElements := opts.MaxElements
 	if maxElements <= 0 {
@@ -507,6 +508,16 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 	}
 	if maxElements > 400 {
 		maxElements = 400
+	}
+	opts.MaxElements = maxElements
+
+	if opts.FocusedOnly || opts.HasPoint {
+		elems, err := b.comUIA.queryOpts(ctx, 0, opts)
+		if err != nil {
+			return nil, "", err
+		}
+		fg, _, _ := procGetForegroundWindow.Call()
+		return elems, getWindowTitle(fg), nil
 	}
 
 	if opts.WindowHandle > math.MaxInt64 {
@@ -524,8 +535,32 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 	}
 	winTitle := getWindowTitle(hwnd)
 
-	elems, err := b.comUIA.query(ctx, hwnd, maxElements, opts.InteractiveOnly, opts.Query)
+	const uiaCacheTTL = 600 * time.Millisecond
+	cacheKey := uiaCacheKey{
+		hwnd:            hwnd,
+		maxElements:     maxElements,
+		interactiveOnly: opts.InteractiveOnly,
+		query:           normalizeUIAQuery(opts.Query),
+	}
+	if !opts.BypassCache {
+		b.uiaCacheMu.Lock()
+		if b.uiaCache.key == cacheKey && time.Since(b.uiaCache.at) < uiaCacheTTL && b.uiaCache.elems != nil {
+			cached := make([]UIElement, len(b.uiaCache.elems))
+			copy(cached, b.uiaCache.elems)
+			title := b.uiaCache.title
+			b.uiaCacheMu.Unlock()
+			return cached, title, nil
+		}
+		b.uiaCacheMu.Unlock()
+	}
+
+	elems, err := b.comUIA.queryOpts(ctx, hwnd, opts)
 	if err == nil {
+		b.uiaCacheMu.Lock()
+		cp := make([]UIElement, len(elems))
+		copy(cp, elems)
+		b.uiaCache = uiaCacheEntry{key: cacheKey, elems: cp, title: winTitle, at: time.Now()}
+		b.uiaCacheMu.Unlock()
 		return elems, winTitle, nil
 	}
 	if ctx.Err() != nil {
@@ -537,6 +572,29 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 		return nil, winTitle, err
 	}
 	return elems, winTitle, nil
+}
+
+// UIAction executes a native Windows UI Automation control pattern action (Invoke, Value,
+// Toggle, SelectionItem, ExpandCollapse, ScrollIntoView, or SetFocus) directly on the target element.
+func (b *windowsBackend) UIAction(ctx context.Context, req UIActionRequest) (*UIActionResult, error) {
+	if req.WindowHandle > math.MaxInt64 {
+		return nil, fmt.Errorf("invalid window handle %d", req.WindowHandle)
+	}
+	hwnd := uintptr(req.WindowHandle)
+	if !req.HasPoint {
+		if hwnd == 0 {
+			hwnd, _, _ = procGetForegroundWindow.Call()
+		}
+		if hwnd == 0 {
+			return nil, errors.New("no foreground window found")
+		}
+		if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
+			return nil, fmt.Errorf("invalid window handle %d", hwnd)
+		}
+	}
+	res, err := b.comUIA.performAction(ctx, hwnd, req)
+	b.invalidateUIACache()
+	return res, err
 }
 
 const (

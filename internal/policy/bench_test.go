@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
 )
 
 func BenchmarkCheckPath(b *testing.B) {

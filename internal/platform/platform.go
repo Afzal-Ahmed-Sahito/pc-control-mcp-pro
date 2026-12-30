@@ -12,6 +12,15 @@ import (
 // ErrUnsupported indicates a platform capability is not yet implemented on this OS.
 var ErrUnsupported = errors.New("operation not supported on this platform")
 
+// ErrHumanYield is returned when human auto-yield detects manual physical mouse movement during AI control.
+var ErrHumanYield = errors.New("human auto-yield triggered: user moved the mouse manually; stop and ask the user before continuing")
+
+// Point represents a 2D coordinate in physical desktop or screenshot space.
+type Point struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
 // SystemInfo describes the host computer's hardware, OS, and runtime state.
 type SystemInfo struct {
 	Hostname      string     `json:"hostname"`
@@ -58,39 +67,46 @@ type DisplayInfo struct {
 
 // ScreenCaptureOptions configures a screenshot capture.
 type ScreenCaptureOptions struct {
-	DisplayIndex int    // -1 = full virtual desktop (default 0 = primary monitor)
+	DisplayIndex int    // -1 = full virtual desktop (default 0 = primary monitor), -2 = active window's monitor
 	WindowHandle uint64 // non-zero captures a specific window
 	RegionX      int
 	RegionY      int
 	RegionW      int
 	RegionH      int
-	MaxWidth     int // resize width cap (default 1280)
-	Quality      int // JPEG quality 1-100 (default 75)
+	MaxWidth     int  // resize width cap (default 1280)
+	Quality      int  // JPEG quality 1-100 (default 75)
+	PreferDXGI   bool // prefer DXGI Desktop Duplication on Windows (auto-falls back to GDI)
 }
 
 // ScreenCaptureResult contains the encoded JPEG image plus exact physical coordinate mapping metadata.
 type ScreenCaptureResult struct {
-	JPEG         []byte  `json:"-"`
-	MIMEType     string  `json:"mime_type"`
-	ImageWidth   int     `json:"image_width"`
-	ImageHeight  int     `json:"image_height"`
-	OriginX      int     `json:"origin_x"`
-	OriginY      int     `json:"origin_y"`
-	SourceWidth  int     `json:"source_width"`
-	SourceHeight int     `json:"source_height"`
-	ScaleX       float64 `json:"scale_x"`
-	ScaleY       float64 `json:"scale_y"`
+	JPEG           []byte  `json:"-"`
+	GrayThumb      []byte  `json:"-"` // compact 64x36 grayscale fingerprint for fast diff/settle detection
+	MIMEType       string  `json:"mime_type"`
+	ImageWidth     int     `json:"image_width"`
+	ImageHeight    int     `json:"image_height"`
+	OriginX        int     `json:"origin_x"`
+	OriginY        int     `json:"origin_y"`
+	SourceWidth    int     `json:"source_width"`
+	SourceHeight   int     `json:"source_height"`
+	ScaleX         float64 `json:"scale_x"`
+	ScaleY         float64 `json:"scale_y"`
+	FrameHash      uint64  `json:"frame_hash,omitempty"`
+	CaptureBackend string  `json:"capture_backend,omitempty"`
 }
 
 // MouseActionRequest describes a mouse operation in physical desktop coordinates.
 type MouseActionRequest struct {
-	Action string // move, click, double_click, right_click, middle_click, down, up, drag, scroll
-	X      int
-	Y      int
-	EndX   int    // for drag
-	EndY   int    // for drag
-	Button string // left, right, middle (for down/up/drag)
-	Delta  int    // wheel notches for scroll (positive = up, negative = down)
+	Action    string   // move, click, double_click, right_click, middle_click, down, up, drag, drag_path, scroll, hscroll
+	X         int
+	Y         int
+	EndX      int      // for drag
+	EndY      int      // for drag
+	Path      []Point  // for drag_path (multi-waypoint smooth drag)
+	Button    string   // left, right, middle (for down/up/drag/drag_path)
+	Delta     int      // wheel notches for scroll/hscroll (positive = up/right, negative = down/left)
+	Modifiers []string // optional modifier keys held during mouse action (e.g. ["ctrl"], ["shift"])
+	Smooth    *bool    // optional per-call override for smooth mouse animation
 }
 
 // KeyboardActionRequest describes a keyboard input operation.
@@ -120,25 +136,34 @@ type WindowInfo struct {
 type WindowManageRequest struct {
 	Handle        uint64
 	TitleContains string
-	Action        string // focus, minimize, maximize, restore, close, move_resize
+	Action        string // focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, move_to_display
 	X             int
 	Y             int
 	Width         int
 	Height        int
+	DisplayIndex  int // target monitor index for snap_* / center / move_to_display (-1 = window's current monitor)
 }
 
 // UIElement represents an element from the OS accessibility tree.
 type UIElement struct {
-	Name         string `json:"name,omitempty"`
-	ControlType  string `json:"control_type"`
-	AutomationID string `json:"automation_id,omitempty"`
-	X            int    `json:"x"`
-	Y            int    `json:"y"`
-	Width        int    `json:"width"`
-	Height       int    `json:"height"`
-	CenterX      int    `json:"center_x"`
-	CenterY      int    `json:"center_y"`
-	Enabled      bool   `json:"enabled"`
+	MarkID       int      `json:"mark_id,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	ControlType  string   `json:"control_type"`
+	AutomationID string   `json:"automation_id,omitempty"`
+	ClassName    string   `json:"class_name,omitempty"`
+	Value        string   `json:"value,omitempty"`
+	ToggleState  string   `json:"toggle_state,omitempty"`
+	IsSelected   *bool    `json:"is_selected,omitempty"`
+	Focused      bool     `json:"focused,omitempty"`
+	HelpText     string   `json:"help_text,omitempty"`
+	Patterns     []string `json:"patterns,omitempty"`
+	X            int      `json:"x"`
+	Y            int      `json:"y"`
+	Width        int      `json:"width"`
+	Height       int      `json:"height"`
+	CenterX      int      `json:"center_x"`
+	CenterY      int      `json:"center_y"`
+	Enabled      bool     `json:"enabled"`
 }
 
 // UIInspectOptions configures accessibility tree inspection.
@@ -147,6 +172,64 @@ type UIInspectOptions struct {
 	MaxElements     int
 	InteractiveOnly bool   // filter to clickable/editable controls natively in UIA
 	Query           string // optional case-insensitive substring match on name or automation_id
+	PointX          int    // physical X for element-at-point lookup (when HasPoint is true)
+	PointY          int    // physical Y for element-at-point lookup (when HasPoint is true)
+	HasPoint        bool
+	FocusedOnly     bool // return only the currently keyboard-focused UI element
+	BypassCache     bool // force a fresh UIA traversal instead of reading the short-TTL cache
+}
+
+// UIActionRequest performs a native UI Automation control pattern action on a target element.
+type UIActionRequest struct {
+	WindowHandle uint64
+	Name         string
+	ControlType  string
+	Action       string // invoke, set_value, toggle, select, expand, collapse, focus, scroll_into_view
+	Value        string // text value for set_value
+	PointX       int    // optional exact physical X (e.g. from Set-of-Mark ID)
+	PointY       int    // optional exact physical Y (e.g. from Set-of-Mark ID)
+	HasPoint     bool
+}
+
+// UIActionResult reports the outcome of a native UI Automation pattern action.
+type UIActionResult struct {
+	Element     UIElement `json:"element"`
+	Action      string    `json:"action"`
+	Method      string    `json:"method"`
+	ToggleState string    `json:"toggle_state,omitempty"`
+	Value       string    `json:"value,omitempty"`
+}
+
+// OCRWord represents a single OCR-recognized word with physical desktop bounding box coordinates.
+type OCRWord struct {
+	Text    string `json:"text"`
+	Line    int    `json:"line"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	CenterX int    `json:"center_x"`
+	CenterY int    `json:"center_y"`
+}
+
+// OCRResult holds full OCR text plus word-level bounding boxes in physical desktop coordinates.
+type OCRResult struct {
+	Text     string    `json:"text"`
+	Words    []OCRWord `json:"words,omitempty"`
+	Engine   string    `json:"engine"`
+	Language string    `json:"language,omitempty"`
+}
+
+// CursorInfo reports the current physical mouse cursor position and active text caret rectangle if available.
+type CursorInfo struct {
+	X                   int    `json:"x"`
+	Y                   int    `json:"y"`
+	CaretAvailable      bool   `json:"caret_available"`
+	CaretX              int    `json:"caret_x,omitempty"`
+	CaretY              int    `json:"caret_y,omitempty"`
+	CaretWidth          int    `json:"caret_width,omitempty"`
+	CaretHeight         int    `json:"caret_height,omitempty"`
+	FocusedWindowHandle uint64 `json:"focused_window_handle,omitempty"`
 }
 
 // Platform defines the OS-abstracted capabilities implemented per operating system.
@@ -157,17 +240,23 @@ type Platform interface {
 	SystemInfo(ctx context.Context) (*SystemInfo, error)
 	ClipboardGet(ctx context.Context) (string, error)
 	ClipboardSet(ctx context.Context, text string) error
+	ClipboardImageGet(ctx context.Context) (pngData []byte, width int, height int, err error)
+	ClipboardImageSet(ctx context.Context, imgBytes []byte) error
+	ClipboardFilesGet(ctx context.Context) ([]string, error)
 
 	// Processes
 	ListProcesses(ctx context.Context, filter string) ([]ProcessInfo, error)
 	KillProcess(ctx context.Context, pid uint32, force bool) error
 
-	// Screen & Vision
+	// Screen, Vision & OCR
 	ListDisplays(ctx context.Context) ([]DisplayInfo, error)
 	CaptureScreen(ctx context.Context, opts ScreenCaptureOptions) (*ScreenCaptureResult, error)
+	RecognizeOCR(ctx context.Context, img []byte, originX, originY int, scaleX, scaleY float64) (*OCRResult, error)
+	CursorInfo(ctx context.Context) (*CursorInfo, error)
 
 	// Input Automation
 	SetSmoothMouse(enabled bool)
+	SetHumanAutoYield(enabled bool)
 	MouseAction(ctx context.Context, req MouseActionRequest) error
 	KeyboardAction(ctx context.Context, req KeyboardActionRequest) error
 
@@ -176,6 +265,7 @@ type Platform interface {
 	ManageWindow(ctx context.Context, req WindowManageRequest) (*WindowInfo, error)
 	LaunchApp(ctx context.Context, target, args, workingDir string) error
 	InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error)
+	UIAction(ctx context.Context, req UIActionRequest) (*UIActionResult, error)
 
 	// Notifications, Media, Recycle Bin & Power
 	Notify(ctx context.Context, title, message string) error
@@ -183,7 +273,7 @@ type Platform interface {
 	RecyclePath(ctx context.Context, path string) error
 	PowerAction(ctx context.Context, action string, brightness int) error
 
-	// Close releases any background platform workers (e.g. warm UIA process).
+	// Close releases any background platform workers (e.g. warm UIA/OCR workers).
 	Close() error
 }
 

@@ -2,16 +2,18 @@ package system
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/platform"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
 const defaultMaxClipboardBytes = 32768
@@ -21,6 +23,9 @@ func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerSystemInfo(srv, deps)
 	registerClipboardGet(srv, deps)
 	registerClipboardSet(srv, deps)
+	registerClipboardImageGet(srv, deps)
+	registerClipboardImageSet(srv, deps)
+	registerClipboardFilesGet(srv, deps)
 	registerNotify(srv, deps)
 	registerMediaControl(srv, deps)
 	registerSystemPower(srv, deps)
@@ -115,6 +120,131 @@ func registerClipboardSet(srv *mcp.Server, deps tools.Dependencies) {
 			return clipboardSetOutput{}, err
 		}
 		return clipboardSetOutput{Length: len(in.Text), Status: "copied"}, nil
+	})
+}
+
+type clipboardImageGetInput struct {
+	SavePath string `json:"save_path,omitempty" jsonschema:"Optional file path to also save the clipboard PNG image"`
+}
+
+func registerClipboardImageGet(srv *mcp.Server, deps tools.Dependencies) {
+	tools.RegisterRaw(srv, deps, &mcp.Tool{
+		Name:        "clipboard_image_get",
+		Title:       "Read Clipboard Image",
+		Description: "Read an image currently stored on the host clipboard as PNG and return it visually (plus optionally save it to save_path).",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:  true,
+			OpenWorldHint: tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, in clipboardImageGetInput) (*mcp.CallToolResult, error) {
+		if strings.TrimSpace(in.SavePath) != "" && tools.IsReadOnlyBatch(ctx) {
+			return nil, errors.New("save_path is not allowed inside batch_read; call clipboard_image_get directly or via batch")
+		}
+		pngData, w, h, err := deps.Platform.ClipboardImageGet(ctx)
+		if err != nil {
+			return nil, err
+		}
+		meta := map[string]any{
+			"mime_type": "image/png",
+			"width":     w,
+			"height":    h,
+			"bytes":     len(pngData),
+		}
+		if p := strings.TrimSpace(in.SavePath); p != "" {
+			if err := deps.Policy.CheckPath(p, true); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(p, pngData, 0o600); err != nil {
+				return nil, fmt.Errorf("save clipboard image to %q: %w", p, err)
+			}
+			meta["saved_path"] = p
+		}
+		encoded, err := json.Marshal(meta)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.ImageContent{Data: pngData, MIMEType: "image/png"},
+				&mcp.TextContent{Text: string(encoded)},
+			},
+		}, nil
+	})
+}
+
+type clipboardImageSetInput struct {
+	FilePath    string `json:"file_path,omitempty" jsonschema:"Path to a local PNG, JPEG, or GIF image file to copy onto the clipboard"`
+	Base64Image string `json:"base64_image,omitempty" jsonschema:"Base64-encoded PNG/JPEG image bytes to copy onto the clipboard (alternative to file_path)"`
+}
+
+type clipboardImageSetOutput struct {
+	Bytes  int    `json:"bytes"`
+	Status string `json:"status"`
+}
+
+func registerClipboardImageSet(srv *mcp.Server, deps tools.Dependencies) {
+	tools.Register(srv, deps, &mcp.Tool{
+		Name:        "clipboard_image_set",
+		Title:       "Write Image to Clipboard",
+		Description: "Copy a local image file (or base64 PNG/JPEG) onto the host clipboard so it can be pasted directly into apps like Paint, WhatsApp, Discord, PowerPoint, or Photoshop.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: tools.BoolPtr(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, in clipboardImageSetInput) (clipboardImageSetOutput, error) {
+		var raw []byte
+		var err error
+		if p := strings.TrimSpace(in.FilePath); p != "" {
+			if err := deps.Policy.CheckPath(p, false); err != nil {
+				return clipboardImageSetOutput{}, err
+			}
+			raw, err = os.ReadFile(p)
+			if err != nil {
+				return clipboardImageSetOutput{}, fmt.Errorf("read image file %q: %w", p, err)
+			}
+		} else if b64 := strings.TrimSpace(in.Base64Image); b64 != "" {
+			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(b64[:idx], "data:") {
+				b64 = b64[idx+1:]
+			}
+			raw, err = base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				return clipboardImageSetOutput{}, fmt.Errorf("decode base64_image: %w", err)
+			}
+		} else {
+			return clipboardImageSetOutput{}, errors.New("either file_path or base64_image is required")
+		}
+		if err := deps.Platform.ClipboardImageSet(ctx, raw); err != nil {
+			return clipboardImageSetOutput{}, err
+		}
+		return clipboardImageSetOutput{Bytes: len(raw), Status: "copied"}, nil
+	})
+}
+
+type clipboardFilesGetOutput struct {
+	Count int      `json:"count"`
+	Files []string `json:"files"`
+}
+
+func registerClipboardFilesGet(srv *mcp.Server, deps tools.Dependencies) {
+	tools.Register(srv, deps, &mcp.Tool{
+		Name:        "clipboard_files_get",
+		Title:       "Read Clipboard File Paths",
+		Description: "Read the list of file/folder paths currently copied on the host clipboard (e.g. copied from Windows File Explorer).",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:  true,
+			OpenWorldHint: tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, _ emptyInput) (clipboardFilesGetOutput, error) {
+		files, err := deps.Platform.ClipboardFilesGet(ctx)
+		if err != nil {
+			return clipboardFilesGetOutput{}, err
+		}
+		if files == nil {
+			files = make([]string, 0)
+		}
+		return clipboardFilesGetOutput{Count: len(files), Files: files}, nil
 	})
 }
 

@@ -184,6 +184,8 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 		return nil, fmt.Errorf("invalid window handle %d", hwnd)
 	}
 
+	defer b.invalidateUIACache()
+
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "focus":
@@ -197,6 +199,10 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 		procShowWindow.Call(hwnd, swRestore)
 	case "close":
 		procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	case "topmost":
+		procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	case "untopmost":
+		procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 	case "move_resize":
 		if req.Width <= 0 || req.Height <= 0 {
 			return nil, errors.New("width and height must be > 0 for move_resize")
@@ -204,8 +210,67 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 		procShowWindow.Call(hwnd, swRestore)
 		procSetWindowPos.Call(hwnd, hwndTop, uintptr(int32(req.X)), uintptr(int32(req.Y)), uintptr(int32(req.Width)), uintptr(int32(req.Height)), swpShowWindow)
 		forceFocusWindow(hwnd)
+	case "snap_left", "snap_right", "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right", "center", "move_to_display":
+		work, err := resolveMonitorWorkRect(ctx, b, hwnd, req.DisplayIndex)
+		if err != nil {
+			return nil, err
+		}
+		wx := int(work.Left)
+		wy := int(work.Top)
+		ww := int(work.Right - work.Left)
+		wh := int(work.Bottom - work.Top)
+		var tx, ty, tw, th int
+		switch action {
+		case "snap_left":
+			tx, ty, tw, th = wx, wy, ww/2, wh
+		case "snap_right":
+			tx, ty, tw, th = wx+ww/2, wy, ww-ww/2, wh
+		case "snap_top_left":
+			tx, ty, tw, th = wx, wy, ww/2, wh/2
+		case "snap_top_right":
+			tx, ty, tw, th = wx+ww/2, wy, ww-ww/2, wh/2
+		case "snap_bottom_left":
+			tx, ty, tw, th = wx, wy+wh/2, ww/2, wh-wh/2
+		case "snap_bottom_right":
+			tx, ty, tw, th = wx+ww/2, wy+wh/2, ww-ww/2, wh-wh/2
+		case "center":
+			var cur winRect
+			procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&cur)))
+			tw = int(cur.Right - cur.Left)
+			th = int(cur.Bottom - cur.Top)
+			if tw <= 0 || tw > ww {
+				tw = ww * 3 / 4
+			}
+			if th <= 0 || th > wh {
+				th = wh * 3 / 4
+			}
+			tx = wx + (ww-tw)/2
+			ty = wy + (wh-th)/2
+		case "move_to_display":
+			var cur winRect
+			procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&cur)))
+			tw = int(cur.Right - cur.Left)
+			th = int(cur.Bottom - cur.Top)
+			if tw <= 0 {
+				tw = ww * 3 / 4
+			}
+			if th <= 0 {
+				th = wh * 3 / 4
+			}
+			if tw > ww {
+				tw = ww
+			}
+			if th > wh {
+				th = wh
+			}
+			tx = wx + (ww-tw)/2
+			ty = wy + (wh-th)/2
+		}
+		procShowWindow.Call(hwnd, swRestore)
+		procSetWindowPos.Call(hwnd, hwndTop, uintptr(int32(tx)), uintptr(int32(ty)), uintptr(int32(tw)), uintptr(int32(th)), swpShowWindow)
+		forceFocusWindow(hwnd)
 	default:
-		return nil, fmt.Errorf("unsupported window action %q (use focus, minimize, maximize, restore, close, or move_resize)", req.Action)
+		return nil, fmt.Errorf("unsupported window action %q (use focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, or move_to_display)", req.Action)
 	}
 
 	// Return updated snapshot if window still exists.
@@ -289,6 +354,43 @@ func getWindowTitle(hwnd uintptr) string {
 	buf := make([]uint16, n+1)
 	procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	return strings.TrimSpace(windows.UTF16ToString(buf))
+}
+
+func resolveMonitorWorkRect(ctx context.Context, b *windowsBackend, hwnd uintptr, displayIndex int) (winRect, error) {
+	if displayIndex >= 0 {
+		displays, err := b.ListDisplays(ctx)
+		if err != nil {
+			return winRect{}, err
+		}
+		if displayIndex >= len(displays) {
+			return winRect{}, fmt.Errorf("display_index %d out of range (found %d displays)", displayIndex, len(displays))
+		}
+		d := displays[displayIndex]
+		// Query MonitorFromPoint at center of target monitor to get its true taskbar-excluded Work rect.
+		cx := int32(d.X + d.Width/2)
+		cy := int32(d.Y + d.Height/2)
+		if hMon, _, _ := procMonitorFromPoint.Call(packWinPoint(int(cx), int(cy)), monitorDefaultToNearest); hMon != 0 {
+			var mi monitorInfoExW
+			mi.Size = uint32(unsafe.Sizeof(mi))
+			if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+				return mi.Work, nil
+			}
+		}
+		return winRect{Left: int32(d.X), Top: int32(d.Y), Right: int32(d.X + d.Width), Bottom: int32(d.Y + d.Height)}, nil
+	}
+	if hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest); hMon != 0 {
+		var mi monitorInfoExW
+		mi.Size = uint32(unsafe.Sizeof(mi))
+		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+			return mi.Work, nil
+		}
+	}
+	displays, err := b.ListDisplays(ctx)
+	if err != nil {
+		return winRect{}, err
+	}
+	d := displays[0]
+	return winRect{Left: int32(d.X), Top: int32(d.Y), Right: int32(d.X + d.Width), Bottom: int32(d.Y + d.Height)}, nil
 }
 
 func queryProcessName(pid uint32) string {

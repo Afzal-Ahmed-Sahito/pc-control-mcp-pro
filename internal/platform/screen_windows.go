@@ -27,6 +27,7 @@ var (
 	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
 	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
 	procMonitorFromWindow   = user32.NewProc("MonitorFromWindow")
+	procMonitorFromPoint    = user32.NewProc("MonitorFromPoint")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procGetDC               = user32.NewProc("GetDC")
 	procReleaseDC           = user32.NewProc("ReleaseDC")
@@ -527,7 +528,7 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 		}
 	}
 
-	finalImg, err := b.capture.captureScaledYCbCr(srcW, srcH, dstW, dstH, draw)
+	finalImg, backendName, err := b.captureScaledWithBackend(opts, srcX, srcY, srcW, srcH, dstW, dstH, draw)
 	if err != nil {
 		return nil, err
 	}
@@ -541,6 +542,7 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 
 	imgW := finalImg.Bounds().Dx()
 	imgH := finalImg.Bounds().Dy()
+	thumb, frameHash := computeYCbCrFingerprint(finalImg)
 
 	buf := acquireJPEGBuf(max(imgW*imgH/8, 16*1024))
 	defer releaseJPEGBuf(buf)
@@ -551,17 +553,78 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 	copy(outJPEG, buf.Bytes())
 
 	return &ScreenCaptureResult{
-		JPEG:         outJPEG,
-		MIMEType:     "image/jpeg",
-		ImageWidth:   imgW,
-		ImageHeight:  imgH,
-		OriginX:      srcX,
-		OriginY:      srcY,
-		SourceWidth:  srcW,
-		SourceHeight: srcH,
-		ScaleX:       math.Round(float64(srcW)/float64(imgW)*10000) / 10000,
-		ScaleY:       math.Round(float64(srcH)/float64(imgH)*10000) / 10000,
+		JPEG:           outJPEG,
+		GrayThumb:      thumb,
+		MIMEType:       "image/jpeg",
+		ImageWidth:     imgW,
+		ImageHeight:    imgH,
+		OriginX:        srcX,
+		OriginY:        srcY,
+		SourceWidth:    srcW,
+		SourceHeight:   srcH,
+		ScaleX:         math.Round(float64(srcW)/float64(imgW)*10000) / 10000,
+		ScaleY:         math.Round(float64(srcH)/float64(imgH)*10000) / 10000,
+		FrameHash:      frameHash,
+		CaptureBackend: backendName,
 	}, nil
+}
+
+func (b *windowsBackend) captureScaledWithBackend(
+	opts ScreenCaptureOptions,
+	srcX, srcY, srcW, srcH, dstW, dstH int,
+	draw func(screenDC, memDC uintptr) error,
+) (*image.YCbCr, string, error) {
+	if opts.PreferDXGI && opts.WindowHandle == 0 {
+		if img, err := b.dxgi.captureRegionScaledYCbCr(srcX, srcY, srcW, srcH, dstW, dstH); err == nil {
+			return img, "dxgi", nil
+		}
+	}
+	img, err := b.capture.captureScaledYCbCr(srcW, srcH, dstW, dstH, draw)
+	if err != nil {
+		return nil, "", err
+	}
+	if opts.WindowHandle != 0 {
+		return img, "print_window", nil
+	}
+	return img, "gdi", nil
+}
+
+const (
+	thumbW = 64
+	thumbH = 36
+)
+
+// computeYCbCrFingerprint builds a compact 64x36 luma thumbnail and 64-bit FNV-1a hash
+// directly from the Y plane in <0.1ms for zero-cost frame-diff and screen-settle detection.
+func computeYCbCrFingerprint(img *image.YCbCr) ([]byte, uint64) {
+	w := img.Bounds().Dx()
+	h := img.Bounds().Dy()
+	if w <= 0 || h <= 0 || len(img.Y) == 0 {
+		return nil, 0
+	}
+	thumb := make([]byte, thumbW*thumbH)
+	var hash uint64 = 14695981039346656037 // FNV-1a 64-bit offset basis
+	const prime uint64 = 1099511628211
+
+	for ty := 0; ty < thumbH; ty++ {
+		sy := (ty*h + h/2) / thumbH
+		if sy >= h {
+			sy = h - 1
+		}
+		rowOff := sy * img.YStride
+		for tx := 0; tx < thumbW; tx++ {
+			sx := (tx*w + w/2) / thumbW
+			if sx >= w {
+				sx = w - 1
+			}
+			v := img.Y[rowOff+sx]
+			thumb[ty*thumbW+tx] = v
+			// Quantize to 6 bits for hash stability against tiny subpixel/cursor jitter.
+			hash ^= uint64(v >> 2)
+			hash *= prime
+		}
+	}
+	return thumb, hash
 }
 
 // A zero last-error code is not a diagnostic when the API itself reports failure.

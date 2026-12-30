@@ -1,4 +1,4 @@
-module github.com/Waddah0-0/gemini-pc-mcp
+module github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro
 
 go 1.27.0
 

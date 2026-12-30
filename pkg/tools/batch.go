@@ -9,7 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
 )
 
 const (

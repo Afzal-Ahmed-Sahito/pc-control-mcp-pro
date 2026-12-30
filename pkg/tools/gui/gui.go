@@ -17,9 +17,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/platform"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
 const (
@@ -29,8 +29,9 @@ const (
 )
 
 type captureState struct {
-	mu   sync.RWMutex
-	last *platform.ScreenCaptureResult
+	mu    sync.RWMutex
+	last  *platform.ScreenCaptureResult
+	marks map[int]SetOfMark
 }
 
 func (c *captureState) set(r *platform.ScreenCaptureResult) {
@@ -38,7 +39,41 @@ func (c *captureState) set(r *platform.ScreenCaptureResult) {
 	defer c.mu.Unlock()
 	cp := *r
 	cp.JPEG = nil
+	cp.GrayThumb = nil
 	c.last = &cp
+}
+
+func (c *captureState) setMarks(marks []SetOfMark) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(marks) == 0 {
+		c.marks = nil
+		return
+	}
+	m := make(map[int]SetOfMark, len(marks))
+	for _, mk := range marks {
+		m[mk.MarkID] = mk
+	}
+	c.marks = m
+}
+
+func (c *captureState) getMark(id int) (SetOfMark, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.marks == nil {
+		return SetOfMark{}, false
+	}
+	mk, ok := c.marks[id]
+	return mk, ok
+}
+
+func (c *captureState) lastFrameHash() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.last == nil {
+		return 0
+	}
+	return c.last.FrameHash
 }
 
 func (c *captureState) hasLast() bool {
@@ -152,7 +187,8 @@ func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerKeyboardAction(srv, deps)
 	registerGUIBatch(srv, deps, state)
 	registerUIInspect(srv, deps)
-	registerUIClick(srv, deps)
+	registerUIClick(srv, deps, state)
+	registerProTools(srv, deps, state)
 }
 
 type emptyInput struct{}
@@ -180,23 +216,28 @@ func registerScreenInfo(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type screenCaptureInput struct {
-	DisplayIndex *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop across all monitors; -2 = monitor containing the active foreground window)"`
-	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional specific window handle (from window_list) to capture"`
-	RegionX      int    `json:"region_x,omitempty" jsonschema:"Optional crop region X in physical pixels"`
-	RegionY      int    `json:"region_y,omitempty" jsonschema:"Optional crop region Y in physical pixels"`
-	RegionW      int    `json:"region_w,omitempty" jsonschema:"Optional crop region width in physical pixels"`
-	RegionH      int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
-	MaxWidth     int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840)"`
-	Quality      int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
-	OCR          bool   `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR and include recognized text in the response"`
-	SaveTemp     bool   `json:"save_temp,omitempty" jsonschema:"Save a temporary JPEG and include its path in the response (disabled by default)"`
+	DisplayIndex    *int   `json:"display_index,omitempty" jsonschema:"Monitor index (0 = primary monitor default; -1 = full virtual desktop across all monitors; -2 = monitor containing the active foreground window)"`
+	WindowHandle    uint64 `json:"window_handle,omitempty" jsonschema:"Optional specific window handle (from window_list) to capture"`
+	RegionX         int    `json:"region_x,omitempty" jsonschema:"Optional crop region X in physical pixels"`
+	RegionY         int    `json:"region_y,omitempty" jsonschema:"Optional crop region Y in physical pixels"`
+	RegionW         int    `json:"region_w,omitempty" jsonschema:"Optional crop region width in physical pixels"`
+	RegionH         int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
+	MaxWidth        int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840)"`
+	Quality         int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	OCR             bool   `json:"ocr,omitempty" jsonschema:"Run native Windows WinRT OCR (or Tesseract fallback) and include recognized text + word bounding boxes"`
+	Annotate        bool   `json:"annotate,omitempty" jsonschema:"Overlay numbered Set-of-Mark (SoM) bounding boxes onto the screenshot and return marks table for direct mark_id clicking"`
+	AnnotateMode    string `json:"annotate_mode,omitempty" jsonschema:"Set-of-Mark source when annotate=true: uia (default), ocr, or hybrid (UIA + non-overlapping OCR words)"`
+	MaxMarks        int    `json:"max_marks,omitempty" jsonschema:"Maximum Set-of-Mark overlays when annotate=true (default 60, max 150)"`
+	PreferDXGI      bool   `json:"prefer_dxgi,omitempty" jsonschema:"Prefer GPU-accelerated DXGI Desktop Duplication capture on Windows (auto-falls back to GDI)"`
+	SkipIfUnchanged bool   `json:"skip_if_unchanged,omitempty" jsonschema:"If true and frame_hash matches the previous capture, skip returning the image payload to save tokens and latency"`
+	SaveTemp        bool   `json:"save_temp,omitempty" jsonschema:"Save a temporary JPEG and include its path in the response (disabled by default)"`
 }
 
 func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "screen_capture",
 		Title:       "Capture Screen Screenshot",
-		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Returns the image and coordinate-mapping metadata. Set ocr=true to run local Tesseract OCR, or save_temp=true to also save a temporary JPEG and return its path. Both options are off by default.",
+		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Supports Set-of-Mark visual grounding (annotate=true + annotate_mode=uia|ocr|hybrid -> click by mark_id), zero-dependency native Windows WinRT OCR (ocr=true), GPU-safe DXGI capture (prefer_dxgi=true), and frame-diff skipping (skip_if_unchanged=true).",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
@@ -221,10 +262,67 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 			RegionH:      in.RegionH,
 			MaxWidth:     in.MaxWidth,
 			Quality:      in.Quality,
+			PreferDXGI:   in.PreferDXGI,
 		})
 		if err != nil {
 			return nil, err
 		}
+
+		if in.SkipIfUnchanged && !in.Annotate && res.FrameHash != 0 && res.FrameHash == state.lastFrameHash() {
+			meta, mErr := json.Marshal(map[string]any{
+				"unchanged":       true,
+				"frame_hash":      res.FrameHash,
+				"capture_backend": res.CaptureBackend,
+			})
+			if mErr != nil {
+				return nil, mErr
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(meta)}}}, nil
+		}
+
+		// Run OCR if explicitly requested or needed for OCR/hybrid Set-of-Mark annotation.
+		annMode := strings.ToLower(strings.TrimSpace(in.AnnotateMode))
+		if annMode == "" {
+			annMode = "uia"
+		}
+		needOCR := in.OCR || (in.Annotate && (annMode == "ocr" || annMode == "hybrid"))
+		var ocrRes *platform.OCRResult
+		var ocrText string
+		var ocrErr error
+		if needOCR {
+			ocrRes, ocrText, ocrErr = recognizeScreenTextWithPlatform(ctx, deps.Platform, res)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+
+		var marks []SetOfMark
+		if in.Annotate {
+			var uiaElems []platform.UIElement
+			if annMode == "uia" || annMode == "hybrid" {
+				maxEl := in.MaxMarks
+				if maxEl <= 0 {
+					maxEl = 80
+				}
+				uiaElems, _, _ = deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
+					WindowHandle:    in.WindowHandle,
+					MaxElements:     maxEl,
+					InteractiveOnly: true,
+				})
+			}
+			var ocrWords []platform.OCRWord
+			if ocrRes != nil {
+				ocrWords = ocrRes.Words
+			}
+			marks = buildSetOfMarks(res, uiaElems, ocrWords, annMode, in.MaxMarks)
+			if len(marks) > 0 {
+				if annotated, aErr := annotateScreenshotJPEG(res, marks, in.Quality); aErr == nil {
+					res.JPEG = annotated
+				}
+			}
+			state.setMarks(marks)
+		}
+
 		var imagePath string
 		if in.SaveTemp {
 			imagePath, err = saveScreenCaptureTempFile(deps, res.JPEG)
@@ -232,17 +330,9 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 				return nil, err
 			}
 		}
-		var ocrText string
-		var ocrErr error
-		if in.OCR {
-			ocrText, ocrErr = recognizeScreenText(ctx, res.JPEG)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-		}
 		state.set(res)
 
-		content, err := screenCaptureContent(res, imagePath, ocrText, ocrErr)
+		content, err := screenCaptureContentFull(res, imagePath, ocrText, ocrRes, ocrErr, marks)
 		if err != nil {
 			return nil, err
 		}
@@ -250,16 +340,58 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 	})
 }
 
+func recognizeScreenTextWithPlatform(ctx context.Context, plat platform.Platform, res *platform.ScreenCaptureResult) (*platform.OCRResult, string, error) {
+	if plat != nil {
+		ocrRes, err := plat.RecognizeOCR(ctx, res.JPEG, res.OriginX, res.OriginY, res.ScaleX, res.ScaleY)
+		if err == nil && ocrRes != nil {
+			return ocrRes, ocrRes.Text, nil
+		}
+		if err != nil && !errors.Is(err, platform.ErrUnsupported) {
+			// Fall back to external Tesseract if WinRT OCR failed for any reason.
+			if text, tErr := recognizeScreenText(ctx, res.JPEG); tErr == nil {
+				return &platform.OCRResult{Text: text, Engine: "tesseract"}, text, nil
+			}
+			return nil, "", err
+		}
+	}
+	text, err := recognizeScreenText(ctx, res.JPEG)
+	if err != nil {
+		return nil, "", err
+	}
+	return &platform.OCRResult{Text: text, Engine: "tesseract"}, text, nil
+}
+
 func screenCaptureContent(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrErr error) ([]mcp.Content, error) {
+	return screenCaptureContentFull(res, imagePath, ocrText, nil, ocrErr, nil)
+}
+
+func screenCaptureContentFull(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrRes *platform.OCRResult, ocrErr error, marks []SetOfMark) ([]mcp.Content, error) {
 	metadata := struct {
 		*platform.ScreenCaptureResult
-		ScreenshotPath string `json:"screenshot_path,omitempty"`
-		OCRText        string `json:"ocr_text,omitempty"`
-		OCRError       string `json:"ocr_error,omitempty"`
+		ScreenshotPath string             `json:"screenshot_path,omitempty"`
+		OCRText        string             `json:"ocr_text,omitempty"`
+		OCREngine      string             `json:"ocr_engine,omitempty"`
+		OCRWords       []platform.OCRWord `json:"ocr_words,omitempty"`
+		OCRError       string             `json:"ocr_error,omitempty"`
+		MarksCount     int                `json:"marks_count,omitempty"`
+		Marks          []SetOfMark        `json:"marks,omitempty"`
 	}{
 		ScreenCaptureResult: res,
 		ScreenshotPath:      imagePath,
 		OCRText:             strings.TrimSpace(ocrText),
+		MarksCount:          len(marks),
+		Marks:               marks,
+	}
+	if ocrRes != nil {
+		metadata.OCREngine = ocrRes.Engine
+		if len(marks) == 0 && len(ocrRes.Words) > 0 {
+			// Include word boxes when OCR was requested directly without SoM duplication.
+			if len(ocrRes.Words) <= 200 {
+				metadata.OCRWords = ocrRes.Words
+			} else {
+				metadata.OCRWords = ocrRes.Words[:200]
+			}
+		}
 	}
 	if ocrErr != nil {
 		metadata.OCRError = ocrErr.Error()
@@ -371,14 +503,17 @@ func validateMouseButton(raw string) error {
 }
 
 type mouseActionInput struct {
-	Action     string `json:"action" jsonschema:"Mouse action: move, click, double_click, right_click, middle_click, down, up, drag, or scroll"`
-	X          int    `json:"x,omitempty" jsonschema:"Target X coordinate"`
-	Y          int    `json:"y,omitempty" jsonschema:"Target Y coordinate"`
-	EndX       int    `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
-	EndY       int    `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
-	Button     string `json:"button,omitempty" jsonschema:"Mouse button for down/up/drag: left (default), right, or middle"`
-	Delta      int    `json:"delta,omitempty" jsonschema:"Wheel scroll notches (positive = scroll up, negative = scroll down, default -3)"`
-	CoordSpace string `json:"coord_space,omitempty" jsonschema:"Coordinate space: desktop (default; physical accepted as alias) or screenshot (auto-mapped from last screen_capture)"`
+	Action     string           `json:"action" jsonschema:"Mouse action: move, click, double_click, right_click, middle_click, down, up, drag, drag_path, scroll, or hscroll"`
+	X          int              `json:"x,omitempty" jsonschema:"Target X coordinate"`
+	Y          int              `json:"y,omitempty" jsonschema:"Target Y coordinate"`
+	EndX       int              `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
+	EndY       int              `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
+	Path       []platform.Point `json:"path,omitempty" jsonschema:"Ordered waypoints [{x,y}, ...] for drag_path smooth multi-segment dragging"`
+	Button     string           `json:"button,omitempty" jsonschema:"Mouse button for down/up/drag/drag_path: left (default), right, or middle"`
+	Delta      int              `json:"delta,omitempty" jsonschema:"Wheel scroll notches for scroll/hscroll (positive = up/right, negative = down/left)"`
+	Modifiers  []string         `json:"modifiers,omitempty" jsonschema:"Optional modifier keys held during the mouse action (e.g. [\"ctrl\"] for zoom scroll, [\"shift\"] for range click)"`
+	Smooth     *bool            `json:"smooth,omitempty" jsonschema:"Optional per-call override for smooth eased cursor animation (false = instant teleport)"`
+	CoordSpace string           `json:"coord_space,omitempty" jsonschema:"Coordinate space: desktop (default; physical accepted as alias) or screenshot (auto-mapped from last screen_capture)"`
 }
 
 type mouseActionOutput struct {
@@ -392,7 +527,7 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "mouse_action",
 		Title:       "Perform Mouse Action",
-		Description: "Move the mouse, click, double-click, right-click, middle-click, drag, or scroll on the host desktop. Use coord_space=desktop (physical accepted as alias) for ui_inspect coordinates or coord_space=screenshot for coordinates read from the last screen_capture.",
+		Description: "Move the mouse, click, double-click, right-click, middle-click, drag, polyline drag_path, or vertical/horizontal scroll on the host desktop, with optional modifier keys (e.g. Ctrl+scroll, Shift+click) and per-call smooth override.",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
@@ -402,13 +537,33 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 		if err := validateMouseButton(in.Button); err != nil {
 			return mouseActionOutput{}, err
 		}
+		for _, m := range in.Modifiers {
+			if err := platform.ValidateKeyName(m); err != nil {
+				return mouseActionOutput{}, fmt.Errorf("modifier %q: %w", m, err)
+			}
+		}
 		useScreenshot, err := parseCoordSpace(in.CoordSpace)
 		if err != nil {
 			return mouseActionOutput{}, err
 		}
 		px, py := in.X, in.Y
 		endX, endY := in.EndX, in.EndY
-		if useScreenshot {
+		var mappedPath []platform.Point
+		if len(in.Path) > 0 {
+			mappedPath = make([]platform.Point, len(in.Path))
+			for i, pt := range in.Path {
+				if useScreenshot {
+					mx, my, mErr := state.mapScreenshotCoord(pt.X, pt.Y)
+					if mErr != nil {
+						return mouseActionOutput{}, mErr
+					}
+					mappedPath[i] = platform.Point{X: mx, Y: my}
+				} else {
+					mappedPath[i] = pt
+				}
+			}
+			px, py = mappedPath[0].X, mappedPath[0].Y
+		} else if useScreenshot {
 			px, py, err = state.mapScreenshotCoord(in.X, in.Y)
 			if err != nil {
 				return mouseActionOutput{}, err
@@ -422,13 +577,16 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 		}
 
 		err = deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
-			Action: in.Action,
-			X:      px,
-			Y:      py,
-			EndX:   endX,
-			EndY:   endY,
-			Button: in.Button,
-			Delta:  in.Delta,
+			Action:    in.Action,
+			X:         px,
+			Y:         py,
+			EndX:      endX,
+			EndY:      endY,
+			Path:      mappedPath,
+			Button:    in.Button,
+			Delta:     in.Delta,
+			Modifiers: in.Modifiers,
+			Smooth:    in.Smooth,
 		})
 		if err != nil {
 			return mouseActionOutput{}, err
@@ -479,41 +637,62 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type batchStep struct {
-	Type         string   `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
-	X            int      `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
-	Y            int      `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
-	EndX         int      `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
-	EndY         int      `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
-	Delta        int      `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll)"`
-	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default; physical accepted as alias) or screenshot coordinates"`
-	Name         string   `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click and ui_wait)"`
-	ControlType  string   `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_wait (e.g. Button, Edit, MenuItem, TabItem)"`
-	WindowHandle uint64   `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_wait"`
-	Text         string   `json:"text,omitempty" jsonschema:"Text to type (for type_text)"`
-	Key          string   `json:"key,omitempty" jsonschema:"Key name (for key_press, key_down, key_up)"`
-	Keys         []string `json:"keys,omitempty" jsonschema:"Key combination (for key_combo)"`
-	Ms           int      `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep/wait max 10000; for ui_wait timeout default 5000 max 15000)"`
+	Type         string           `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
+	X            int              `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
+	Y            int              `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
+	EndX         int              `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
+	EndY         int              `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
+	Path         []platform.Point `json:"path,omitempty" jsonschema:"Waypoints [{x,y},...] for drag_path"`
+	Button       string           `json:"button,omitempty" jsonschema:"Mouse button (for drag/drag_path)"`
+	Modifiers    []string         `json:"modifiers,omitempty" jsonschema:"Modifier keys held during mouse step"`
+	Delta        int              `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll/hscroll)"`
+	CoordSpace   string           `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default; physical accepted as alias) or screenshot coordinates"`
+	MarkID       int              `json:"mark_id,omitempty" jsonschema:"Set-of-Mark ID (for mark_click or ui_action)"`
+	Action       string           `json:"action,omitempty" jsonschema:"Sub-action for mark_click/ocr_click (click, double_click, right_click) or ui_action (invoke, set_value, toggle, select, expand, collapse, focus, scroll_into_view)"`
+	Value        string           `json:"value,omitempty" jsonschema:"Text value for ui_action=set_value"`
+	Name         string           `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click, ui_action, and ui_wait)"`
+	ControlType  string           `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_action/ui_wait"`
+	WindowHandle uint64           `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_action/ui_wait/ocr_click"`
+	Text         string           `json:"text,omitempty" jsonschema:"Text to type (for type_text) or OCR phrase (for ocr_click/ocr_wait)"`
+	Occurrence   int              `json:"occurrence,omitempty" jsonschema:"1-based occurrence index for ocr_click (default 1)"`
+	Key          string           `json:"key,omitempty" jsonschema:"Key name (for key_press, key_down, key_up)"`
+	Keys         []string         `json:"keys,omitempty" jsonschema:"Key combination (for key_combo)"`
+	Ms           int              `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep/wait max 10000; for ui_wait/ocr_wait timeout default 5000 max 15000)"`
 }
 
 type guiBatchInput struct {
 	Actions      []batchStep `json:"actions" jsonschema:"Ordered list of GUI actions to execute in one roundtrip (max 50 steps)"`
 	StepDelayMs  int         `json:"step_delay_ms,omitempty" jsonschema:"Optional pause in milliseconds between steps (default 80, max 2000)"`
 	CaptureAfter bool        `json:"capture_after,omitempty" jsonschema:"If true, capture and return a screenshot after the batch finishes (defaults to the active window's monitor)"`
+	Annotate     bool        `json:"annotate,omitempty" jsonschema:"If true with capture_after=true, overlay Set-of-Mark numbered badges onto the returned screenshot"`
+	AnnotateMode string      `json:"annotate_mode,omitempty" jsonschema:"Set-of-Mark source when annotate=true: uia (default), ocr, or hybrid"`
+	PreferDXGI   bool        `json:"prefer_dxgi,omitempty" jsonschema:"Prefer GPU-accelerated DXGI capture when capture_after=true"`
 	WindowHandle uint64      `json:"window_handle,omitempty" jsonschema:"Optional window handle to capture when capture_after=true"`
 	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors, -2=active window's monitor; omit to default to -2)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
-	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR on the capture_after screenshot"`
+	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run native Windows WinRT OCR (or Tesseract fallback) on the capture_after screenshot"`
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
-const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, scroll, ui_click, ui_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
+const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
 
 func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 	for idx, step := range actions {
 		kind := strings.ToLower(strings.TrimSpace(step.Type))
 		switch kind {
 		case "sleep", "wait":
-		case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
+		case "move", "click", "double_click", "right_click", "middle_click", "drag", "drag_path", "scroll", "hscroll":
+			if err := validateMouseButton(step.Button); err != nil {
+				return fmt.Errorf("step %d: %w", idx+1, err)
+			}
+			for _, m := range step.Modifiers {
+				if err := platform.ValidateKeyName(m); err != nil {
+					return fmt.Errorf("step %d (modifier): %w", idx+1, err)
+				}
+			}
+			if kind == "drag_path" && len(step.Path) < 2 {
+				return fmt.Errorf("step %d (drag_path): path with at least 2 points is required", idx+1)
+			}
 			useScreenshot, err := parseCoordSpace(step.CoordSpace)
 			if err != nil {
 				return fmt.Errorf("step %d: %w", idx+1, err)
@@ -521,9 +700,25 @@ func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 			if useScreenshot && !state.hasLast() {
 				return fmt.Errorf("step %d: no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=desktop", idx+1)
 			}
-		case "ui_click", "ui_wait":
+		case "mark_click":
+			if step.MarkID <= 0 {
+				return fmt.Errorf("step %d (mark_click): positive mark_id is required", idx+1)
+			}
+		case "ui_click":
+			if step.MarkID <= 0 && strings.TrimSpace(step.Name) == "" {
+				return fmt.Errorf("step %d (ui_click): element name or mark_id is required", idx+1)
+			}
+		case "ui_action":
+			if step.MarkID <= 0 && strings.TrimSpace(step.Name) == "" {
+				return fmt.Errorf("step %d (ui_action): element name or mark_id is required", idx+1)
+			}
+		case "ui_wait":
 			if strings.TrimSpace(step.Name) == "" {
-				return fmt.Errorf("step %d (%s): element name is required", idx+1, kind)
+				return fmt.Errorf("step %d (ui_wait): element name is required", idx+1)
+			}
+		case "ocr_click", "ocr_wait":
+			if strings.TrimSpace(step.Text) == "" {
+				return fmt.Errorf("step %d (%s): text is required", idx+1, kind)
 			}
 		case "type_text":
 		case "key_press", "key_down", "key_up":
@@ -635,14 +830,28 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					timer.Stop()
 					return nil, ctx.Err()
 				}
-			case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
+			case "move", "click", "double_click", "right_click", "middle_click", "drag", "drag_path", "scroll", "hscroll":
 				if deps.OnActivity != nil {
 					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", clientLabel, idx+1, len(in.Actions), kind))
 				}
 				useScreenshot, _ := parseCoordSpace(step.CoordSpace)
 				px, py := step.X, step.Y
 				endX, endY := step.EndX, step.EndY
-				if useScreenshot {
+				var mappedPath []platform.Point
+				if len(step.Path) > 0 {
+					mappedPath = make([]platform.Point, len(step.Path))
+					for pi, pt := range step.Path {
+						if useScreenshot {
+							mx, my, err := state.mapScreenshotCoord(pt.X, pt.Y)
+							if err != nil {
+								return nil, fmt.Errorf("step %d: %w", idx+1, err)
+							}
+							mappedPath[pi] = platform.Point{X: mx, Y: my}
+						} else {
+							mappedPath[pi] = pt
+						}
+					}
+				} else if useScreenshot {
 					var err error
 					px, py, err = state.mapScreenshotCoord(step.X, step.Y)
 					if err != nil {
@@ -656,29 +865,133 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					}
 				}
 				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
-					Action: kind,
-					X:      px,
-					Y:      py,
-					EndX:   endX,
-					EndY:   endY,
-					Delta:  step.Delta,
+					Action:    kind,
+					X:         px,
+					Y:         py,
+					EndX:      endX,
+					EndY:      endY,
+					Path:      mappedPath,
+					Button:    step.Button,
+					Delta:     step.Delta,
+					Modifiers: step.Modifiers,
 				}); err != nil {
 					return nil, fmt.Errorf("step %d (%s): %w", idx+1, kind, err)
+				}
+			case "mark_click":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (mark #%d)", clientLabel, idx+1, len(in.Actions), step.MarkID))
+				}
+				mk, ok := state.getMark(step.MarkID)
+				if !ok {
+					return nil, fmt.Errorf("step %d (mark_click #%d): mark not found in last annotated capture", idx+1, step.MarkID)
+				}
+				mAct := strings.ToLower(strings.TrimSpace(step.Action))
+				if mAct == "" {
+					mAct = "click"
+				}
+				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
+					Action: mAct,
+					X:      mk.CenterX,
+					Y:      mk.CenterY,
+				}); err != nil {
+					return nil, fmt.Errorf("step %d (mark_click #%d): %w", idx+1, step.MarkID, err)
 				}
 			case "ui_click":
 				if deps.OnActivity != nil {
 					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click %s)", clientLabel, idx+1, len(in.Actions), step.Name))
 				}
-				el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
-				if err != nil {
-					return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+				var cx, cy int
+				if step.MarkID > 0 {
+					mk, ok := state.getMark(step.MarkID)
+					if !ok {
+						return nil, fmt.Errorf("step %d (ui_click mark #%d): mark not found", idx+1, step.MarkID)
+					}
+					cx, cy = mk.CenterX, mk.CenterY
+				} else {
+					el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
+					if err != nil {
+						return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+					}
+					cx, cy = el.CenterX, el.CenterY
 				}
 				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
 					Action: "click",
-					X:      el.CenterX,
-					Y:      el.CenterY,
+					X:      cx,
+					Y:      cy,
 				}); err != nil {
 					return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
+				}
+			case "ui_action":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (ui_action %s)", clientLabel, idx+1, len(in.Actions), step.Action))
+				}
+				req := platform.UIActionRequest{
+					WindowHandle: step.WindowHandle,
+					Name:         step.Name,
+					ControlType:  step.ControlType,
+					Action:       step.Action,
+					Value:        step.Value,
+				}
+				if step.MarkID > 0 {
+					mk, ok := state.getMark(step.MarkID)
+					if !ok {
+						return nil, fmt.Errorf("step %d (ui_action mark #%d): mark not found", idx+1, step.MarkID)
+					}
+					req.PointX = mk.CenterX
+					req.PointY = mk.CenterY
+					req.HasPoint = true
+				}
+				if _, err := deps.Platform.UIAction(ctx, req); err != nil {
+					return nil, fmt.Errorf("step %d (ui_action): %w", idx+1, err)
+				}
+			case "ocr_click":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (ocr_click %s)", clientLabel, idx+1, len(in.Actions), step.Text))
+				}
+				capRes, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
+					DisplayIndex: -2,
+					WindowHandle: step.WindowHandle,
+					MaxWidth:     1920,
+					Quality:      85,
+				})
+				if err != nil {
+					return nil, fmt.Errorf("step %d (ocr_click %q): %w", idx+1, step.Text, err)
+				}
+				ocrRes, err := deps.Platform.RecognizeOCR(ctx, capRes.JPEG, capRes.OriginX, capRes.OriginY, capRes.ScaleX, capRes.ScaleY)
+				if err != nil {
+					return nil, fmt.Errorf("step %d (ocr_click %q): %w", idx+1, step.Text, err)
+				}
+				match, ok := matchOCRPhrase(ocrRes.Words, step.Text, step.Occurrence)
+				if !ok {
+					return nil, fmt.Errorf("step %d (ocr_click %q): text not found on screen", idx+1, step.Text)
+				}
+				mAct := strings.ToLower(strings.TrimSpace(step.Action))
+				if mAct == "" {
+					mAct = "click"
+				}
+				if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
+					Action: mAct,
+					X:      match.CenterX,
+					Y:      match.CenterY,
+				}); err != nil {
+					return nil, fmt.Errorf("step %d (ocr_click %q): %w", idx+1, step.Text, err)
+				}
+			case "ocr_wait":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (ocr_wait %s)", clientLabel, idx+1, len(in.Actions), step.Text))
+				}
+				timeoutMs := step.Ms
+				if timeoutMs <= 0 {
+					timeoutMs = 5000
+				}
+				if timeoutMs > 15000 {
+					timeoutMs = 15000
+				}
+				if err := waitForOCRText(ctx, deps.Platform, step.WindowHandle, step.Text, timeoutMs); err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, fmt.Errorf("step %d (ocr_wait %q): %w", idx+1, step.Text, err)
 				}
 			case "ui_wait":
 				if deps.OnActivity != nil {
@@ -747,6 +1060,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				WindowHandle: in.WindowHandle,
 				MaxWidth:     in.MaxWidth,
 				Quality:      75,
+				PreferDXGI:   in.PreferDXGI,
 			})
 			if err != nil {
 				if ctx.Err() != nil {
@@ -755,6 +1069,52 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				summary["capture_error"] = err.Error()
 			} else {
 				summary["capture"] = res
+				annMode := strings.ToLower(strings.TrimSpace(in.AnnotateMode))
+				if annMode == "" {
+					annMode = "uia"
+				}
+				needOCR := in.OCR || (in.Annotate && (annMode == "ocr" || annMode == "hybrid"))
+				var ocrRes *platform.OCRResult
+				if needOCR {
+					var ocrText string
+					var ocrErr error
+					ocrRes, ocrText, ocrErr = recognizeScreenTextWithPlatform(ctx, deps.Platform, res)
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if ocrErr != nil {
+						summary["ocr_error"] = ocrErr.Error()
+					} else {
+						summary["ocr_text"] = ocrText
+						if ocrRes != nil {
+							summary["ocr_engine"] = ocrRes.Engine
+						}
+					}
+				}
+				if in.Annotate {
+					var uiaElems []platform.UIElement
+					if annMode == "uia" || annMode == "hybrid" {
+						uiaElems, _, _ = deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
+							WindowHandle:    in.WindowHandle,
+							MaxElements:     80,
+							InteractiveOnly: true,
+							BypassCache:     true,
+						})
+					}
+					var ocrWords []platform.OCRWord
+					if ocrRes != nil {
+						ocrWords = ocrRes.Words
+					}
+					marks := buildSetOfMarks(res, uiaElems, ocrWords, annMode, 60)
+					if len(marks) > 0 {
+						if annotated, aErr := annotateScreenshotJPEG(res, marks, 78); aErr == nil {
+							res.JPEG = annotated
+						}
+						summary["marks_count"] = len(marks)
+						summary["marks"] = marks
+					}
+					state.setMarks(marks)
+				}
 				if in.SaveTemp {
 					imagePath, saveErr := saveScreenCaptureTempFile(deps, res.JPEG)
 					if ctx.Err() != nil {
@@ -764,17 +1124,6 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 						summary["save_temp_error"] = saveErr.Error()
 					} else {
 						summary["screenshot_path"] = imagePath
-					}
-				}
-				if in.OCR {
-					ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					if ocrErr != nil {
-						summary["ocr_error"] = ocrErr.Error()
-					} else {
-						summary["ocr_text"] = ocrText
 					}
 				}
 				state.set(res)
@@ -795,6 +1144,10 @@ type uiInspectInput struct {
 	InteractiveOnly *bool  `json:"interactive_only,omitempty" jsonschema:"Filter to interactive clickable/editable controls exposed by the platform accessibility service (default true)"`
 	Query           string `json:"query,omitempty" jsonschema:"Optional case-insensitive substring filter on element name or automation_id"`
 	MaxElements     int    `json:"max_elements,omitempty" jsonschema:"Maximum elements to return (default 150, max 400)"`
+	PointX          *int   `json:"point_x,omitempty" jsonschema:"Optional physical X coordinate to inspect the exact UI element under that point"`
+	PointY          *int   `json:"point_y,omitempty" jsonschema:"Optional physical Y coordinate to inspect the exact UI element under that point"`
+	FocusedOnly     bool   `json:"focused_only,omitempty" jsonschema:"If true, return only the currently keyboard-focused UI element"`
+	BypassCache     bool   `json:"bypass_cache,omitempty" jsonschema:"If true, skip the 600ms UIA snapshot cache and force a fresh tree walk"`
 }
 
 type uiInspectOutput struct {
@@ -807,7 +1160,7 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "ui_inspect",
 		Title:       "Inspect UI Accessibility Tree",
-		Description: "Inspect the active or target window's accessibility tree using Windows UI Automation or Linux/X11 AT-SPI, when available. Returns controls with names, roles, enabled state, and screen coordinates; use query to filter labels.",
+		Description: "Inspect the active or target window's accessibility tree using native COM Windows UI Automation or Linux/X11 AT-SPI. Returns controls with names, roles, value, toggle/selection/focus state, supported UIA patterns, and screen coordinates. Also supports point_x/point_y element-at-point lookup and focused_only mode.",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
@@ -817,12 +1170,20 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 		if in.InteractiveOnly != nil {
 			interOnly = *in.InteractiveOnly
 		}
-		elems, title, err := deps.Platform.InspectUI(ctx, platform.UIInspectOptions{
+		opts := platform.UIInspectOptions{
 			WindowHandle:    in.WindowHandle,
 			MaxElements:     in.MaxElements,
 			InteractiveOnly: interOnly,
 			Query:           in.Query,
-		})
+			FocusedOnly:     in.FocusedOnly,
+			BypassCache:     in.BypassCache,
+		}
+		if in.PointX != nil && in.PointY != nil {
+			opts.PointX = *in.PointX
+			opts.PointY = *in.PointY
+			opts.HasPoint = true
+		}
+		elems, title, err := deps.Platform.InspectUI(ctx, opts)
 		if err != nil {
 			return uiInspectOutput{}, err
 		}
@@ -835,31 +1196,34 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type uiClickInput struct {
-	Name         string `json:"name" jsonschema:"Visible label, name, or automation_id of the UI element to click (case-insensitive)"`
+	MarkID       int    `json:"mark_id,omitempty" jsonschema:"Set-of-Mark ID from the last annotated screen_capture (fastest, skips re-walking the UIA tree)"`
+	Name         string `json:"name,omitempty" jsonschema:"Visible label, name, or automation_id of the UI element to click (case-insensitive; required if mark_id is omitted)"`
 	ControlType  string `json:"control_type,omitempty" jsonschema:"Optional control type filter (e.g. Button, Edit, MenuItem, TabItem, Hyperlink)"`
 	Action       string `json:"action,omitempty" jsonschema:"Click type: click (default), double_click, or right_click"`
+	Method       string `json:"method,omitempty" jsonschema:"Execution method: mouse (default) or pattern (native UIA InvokePattern without moving cursor)"`
 	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional target window handle (default: active foreground window)"`
 }
 
 type uiClickOutput struct {
 	Element platform.UIElement `json:"element"`
 	Action  string             `json:"action"`
+	Method  string             `json:"method,omitempty"`
 	Status  string             `json:"status"`
 }
 
-func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
+func registerUIClick(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "ui_click",
-		Title:       "Click UI Element by Name",
-		Description: "Find a UI element by name in Windows UI Automation or Linux/X11 AT-SPI, move the mouse to its center, and click it. Use screen_capture and mouse_action where accessibility support is unavailable.",
+		Title:       "Click UI Element by Mark ID or Name",
+		Description: "Click a UI element directly by its Set-of-Mark mark_id (from screen_capture with annotate=true) or by name/automation_id in Windows UI Automation or Linux AT-SPI. Set method=pattern to invoke via native UIA InvokePattern without moving the mouse cursor.",
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in uiClickInput) (uiClickOutput, error) {
-		if strings.TrimSpace(in.Name) == "" {
-			return uiClickOutput{}, errors.New("name is required")
+		if in.MarkID <= 0 && strings.TrimSpace(in.Name) == "" {
+			return uiClickOutput{}, errors.New("either mark_id or name is required")
 		}
 		act := strings.ToLower(strings.TrimSpace(in.Action))
 		if act == "" {
@@ -870,10 +1234,65 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		default:
 			return uiClickOutput{}, fmt.Errorf("unsupported ui_click action %q (use click, double_click, or right_click)", in.Action)
 		}
-		el, err := findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
-		if err != nil {
-			return uiClickOutput{}, err
+
+		method := strings.ToLower(strings.TrimSpace(in.Method))
+		if method == "" {
+			method = "mouse"
 		}
+		if method == "pattern" && act == "click" {
+			req := platform.UIActionRequest{
+				WindowHandle: in.WindowHandle,
+				Name:         in.Name,
+				ControlType:  in.ControlType,
+				Action:       "invoke",
+			}
+			if in.MarkID > 0 {
+				mk, ok := state.getMark(in.MarkID)
+				if !ok {
+					return uiClickOutput{}, fmt.Errorf("mark_id %d not found in last annotated capture", in.MarkID)
+				}
+				req.PointX = mk.CenterX
+				req.PointY = mk.CenterY
+				req.HasPoint = true
+			}
+			res, err := deps.Platform.UIAction(ctx, req)
+			if err != nil {
+				return uiClickOutput{}, err
+			}
+			return uiClickOutput{Element: res.Element, Action: act, Method: res.Method, Status: "ok"}, nil
+		}
+
+		var el platform.UIElement
+		if in.MarkID > 0 {
+			mk, ok := state.getMark(in.MarkID)
+			if !ok {
+				return uiClickOutput{}, fmt.Errorf("mark_id %d not found in last annotated capture; call screen_capture with annotate=true first", in.MarkID)
+			}
+			el = platform.UIElement{
+				MarkID:       mk.MarkID,
+				Name:         mk.Name,
+				ControlType:  mk.ControlType,
+				AutomationID: mk.AutomationID,
+				Value:        mk.Value,
+				ToggleState:  mk.ToggleState,
+				Focused:      mk.Focused,
+				Patterns:     mk.Patterns,
+				X:            mk.X,
+				Y:            mk.Y,
+				Width:        mk.Width,
+				Height:       mk.Height,
+				CenterX:      mk.CenterX,
+				CenterY:      mk.CenterY,
+				Enabled:      mk.Enabled,
+			}
+		} else {
+			var err error
+			el, err = findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+			if err != nil {
+				return uiClickOutput{}, err
+			}
+		}
+
 		if err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
 			Action: act,
 			X:      el.CenterX,
@@ -881,11 +1300,59 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		}); err != nil {
 			return uiClickOutput{}, err
 		}
-		return uiClickOutput{Element: el, Action: act, Status: "ok"}, nil
+		return uiClickOutput{Element: el, Action: act, Method: "mouse", Status: "ok"}, nil
 	})
 }
 
+func waitForOCRText(ctx context.Context, plat platform.Platform, hwnd uint64, phrase string, timeoutMs int) error {
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		capRes, err := plat.CaptureScreen(waitCtx, platform.ScreenCaptureOptions{
+			DisplayIndex: -2,
+			WindowHandle: hwnd,
+			MaxWidth:     1600,
+			Quality:      80,
+		})
+		if err == nil {
+			if ocrRes, oErr := plat.RecognizeOCR(waitCtx, capRes.JPEG, capRes.OriginX, capRes.OriginY, capRes.ScaleX, capRes.ScaleY); oErr == nil {
+				if _, found := matchOCRPhrase(ocrRes.Words, phrase, 1); found {
+					return nil
+				}
+			}
+		}
+		if waitCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out after %dms waiting for OCR text %q", timeoutMs, phrase)
+		}
+		t := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-t.C:
+		case <-waitCtx.Done():
+			t.Stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out after %dms waiting for OCR text %q", timeoutMs, phrase)
+		}
+	}
+}
+
+func findUIElementFresh(ctx context.Context, plat platform.Platform, hwnd uint64, name, controlType string) (platform.UIElement, error) {
+	return findUIElementOpts(ctx, plat, hwnd, name, controlType, true)
+}
+
 func findUIElement(ctx context.Context, plat platform.Platform, hwnd uint64, name, controlType string) (platform.UIElement, error) {
+	return findUIElementOpts(ctx, plat, hwnd, name, controlType, false)
+}
+
+func findUIElementOpts(ctx context.Context, plat platform.Platform, hwnd uint64, name, controlType string, bypassCache bool) (platform.UIElement, error) {
 	target := strings.ToLower(strings.TrimSpace(name))
 	if target == "" {
 		return platform.UIElement{}, errors.New("element name is required")
@@ -899,6 +1366,7 @@ func findUIElement(ctx context.Context, plat platform.Platform, hwnd uint64, nam
 			MaxElements:     80,
 			InteractiveOnly: interOnly,
 			Query:           name,
+			BypassCache:     bypassCache,
 		})
 		if err != nil {
 			return platform.UIElement{}, err

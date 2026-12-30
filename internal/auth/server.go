@@ -26,7 +26,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/time/rate"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
 )
 
 const (

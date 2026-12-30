@@ -16,8 +16,8 @@ import (
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/platform"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
 )
 
 // Dependencies bundles shared runtime services injected into every tool pack.
@@ -150,7 +150,8 @@ func (r *Registry) invoke(ctx context.Context, name string, args map[string]any,
 func IsGUITool(name string) bool {
 	switch name {
 	case "screen_capture", "mouse_action", "keyboard_action", "gui_batch",
-		"ui_inspect", "ui_click", "window_manage", "app_launch":
+		"ui_inspect", "ui_click", "ui_action", "ocr_click", "wait_for",
+		"cursor_info", "window_manage", "app_launch":
 		return true
 	default:
 		return false
@@ -179,6 +180,14 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 		action = "Inspecting UI"
 	case "ui_click":
 		action = "Clicking UI element"
+	case "ui_action":
+		action = "Invoking UI pattern"
+	case "ocr_click":
+		action = "Clicking OCR text"
+	case "wait_for":
+		action = "Waiting for UI state"
+	case "cursor_info":
+		action = "Checking cursor"
 	case "window_list":
 		action = "Checking windows"
 	case "window_manage":
@@ -191,7 +200,7 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 		action = "Interactive terminal"
 	case "fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage":
 		action = "Working with files"
-	case "clipboard_get", "clipboard_set":
+	case "clipboard_get", "clipboard_set", "clipboard_image_get", "clipboard_image_set", "clipboard_files_get":
 		action = "Using clipboard"
 	case "notify":
 		action = "Sending notification"

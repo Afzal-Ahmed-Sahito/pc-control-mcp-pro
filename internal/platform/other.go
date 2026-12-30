@@ -51,6 +51,21 @@ func (b *otherBackend) SystemInfo(_ context.Context) (*SystemInfo, error) {
 
 func (b *otherBackend) ClipboardGet(_ context.Context) (string, error) { return "", ErrUnsupported }
 func (b *otherBackend) ClipboardSet(_ context.Context, _ string) error { return ErrUnsupported }
+func (b *otherBackend) ClipboardImageGet(_ context.Context) ([]byte, int, int, error) {
+	return nil, 0, 0, ErrUnsupported
+}
+func (b *otherBackend) ClipboardImageSet(_ context.Context, _ []byte) error { return ErrUnsupported }
+func (b *otherBackend) ClipboardFilesGet(_ context.Context) ([]string, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) RecognizeOCR(_ context.Context, _ []byte, _, _ int, _, _ float64) (*OCRResult, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) CursorInfo(_ context.Context) (*CursorInfo, error) { return nil, ErrUnsupported }
+func (b *otherBackend) SetHumanAutoYield(_ bool)                          {}
+func (b *otherBackend) UIAction(_ context.Context, _ UIActionRequest) (*UIActionResult, error) {
+	return nil, ErrUnsupported
+}
 func (b *otherBackend) ListProcesses(_ context.Context, _ string) ([]ProcessInfo, error) {
 	return nil, ErrUnsupported
 }

@@ -14,8 +14,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/platform"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
 // Register adds window management, application launching tools, and the host://windows/open resource.
@@ -59,11 +59,12 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 type windowManageInput struct {
 	Handle        uint64 `json:"handle,omitempty" jsonschema:"Window handle (from window_list)"`
 	TitleContains string `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name (used if handle is omitted)"`
-	Action        string `json:"action" jsonschema:"Action: focus, minimize, maximize, restore, close, or move_resize"`
+	Action        string `json:"action" jsonschema:"Action: focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, or move_to_display"`
 	X             int    `json:"x,omitempty" jsonschema:"Target X position (for move_resize)"`
 	Y             int    `json:"y,omitempty" jsonschema:"Target Y position (for move_resize)"`
 	Width         int    `json:"width,omitempty" jsonschema:"Target width in pixels (for move_resize)"`
 	Height        int    `json:"height,omitempty" jsonschema:"Target height in pixels (for move_resize)"`
+	DisplayIndex  *int   `json:"display_index,omitempty" jsonschema:"Target monitor index for snap_*, center, or move_to_display (omit to use the window's current monitor)"`
 }
 
 type windowManageOutput struct {
@@ -75,9 +76,9 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "window_manage",
 		Title:       "Manage Window",
-		Description: "Focus, minimize, maximize, restore, move/resize, or close an open window by handle or title substring.",
+		Description: "Focus, minimize, maximize, restore, move/resize, snap to monitor halves/quadrants, center, pin always-on-top, move across monitors, or close an open window by handle or title substring.",
 		InputSchema: tools.InputSchemaWithEnums[windowManageInput](map[string][]any{
-			"action": {"focus", "minimize", "maximize", "restore", "close", "move_resize"},
+			"action": {"focus", "minimize", "maximize", "restore", "close", "move_resize", "snap_left", "snap_right", "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right", "center", "topmost", "untopmost", "move_to_display"},
 		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
@@ -85,6 +86,10 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in windowManageInput) (windowManageOutput, error) {
+		displayIdx := -1
+		if in.DisplayIndex != nil {
+			displayIdx = *in.DisplayIndex
+		}
 		win, err := deps.Platform.ManageWindow(ctx, platform.WindowManageRequest{
 			Handle:        in.Handle,
 			TitleContains: in.TitleContains,
@@ -93,6 +98,7 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 			Y:             in.Y,
 			Width:         in.Width,
 			Height:        in.Height,
+			DisplayIndex:  displayIdx,
 		})
 		if err != nil {
 			return windowManageOutput{}, err

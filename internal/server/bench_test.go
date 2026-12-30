@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/auth"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
 )
 
 func BenchmarkAllowedHostMiddleware(b *testing.B) {

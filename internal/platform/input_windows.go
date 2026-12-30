@@ -42,6 +42,7 @@ const (
 	mouseEventFMiddleDown  = 0x0020
 	mouseEventFMiddleUp    = 0x0040
 	mouseEventFWheel       = 0x0800
+	mouseEventFHWheel      = 0x1000
 	mouseEventFVirtualDesk = 0x4000
 	mouseEventFAbsolute    = 0x8000
 
@@ -104,19 +105,68 @@ type winKeybdInput struct {
 	KI   keybdInput
 }
 
-// MouseAction executes mouse movement, clicks, drags, or wheel scrolling in physical desktop coordinates.
+// MouseAction executes mouse movement, clicks, drags, polyline drags, or vertical/horizontal
+// wheel scrolling in physical desktop coordinates, with optional modifier keys and human auto-yield.
 func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest) error {
+	if err := b.checkHumanAutoYield(); err != nil {
+		return err
+	}
 	downFlag, upFlag, err := mouseButtonFlags(req.Button)
 	if err != nil {
 		return err
 	}
-	smooth := b.smoothMouse.Load()
-	moveTo := func(x, y int) error {
-		if smooth {
-			return smoothMouseMove(ctx, x, y)
-		}
-		return sendMouseMove(x, y)
+
+	// Optional modifier keys held for the duration of the mouse action (e.g. Ctrl+scroll, Shift+drag).
+	type modKV struct {
+		vk  uint16
+		ext bool
 	}
+	var mods []modKV
+	for _, m := range req.Modifiers {
+		vk, ext, mErr := parseVirtualKey(m)
+		if mErr != nil {
+			return fmt.Errorf("modifier %q: %w", m, mErr)
+		}
+		mods = append(mods, modKV{vk: vk, ext: ext})
+	}
+	if len(mods) > 0 {
+		downs := make([]winKeybdInput, 0, len(mods))
+		for _, m := range mods {
+			downs = append(downs, makeKeyInput(m.vk, m.ext, false))
+		}
+		if err := sendKeybdInputs(downs); err != nil {
+			return err
+		}
+		defer func() {
+			ups := make([]winKeybdInput, 0, len(mods))
+			for i := len(mods) - 1; i >= 0; i-- {
+				ups = append(ups, makeKeyInput(mods[i].vk, mods[i].ext, true))
+			}
+			_ = sendKeybdInputs(ups)
+		}()
+	}
+
+	smooth := b.smoothMouse.Load()
+	if req.Smooth != nil {
+		smooth = *req.Smooth
+	}
+	moveTo := func(x, y int) error {
+		if err := b.checkHumanAutoYield(); err != nil {
+			return err
+		}
+		var mErr error
+		if smooth {
+			mErr = smoothMouseMove(ctx, x, y)
+		} else {
+			mErr = sendMouseMove(x, y)
+		}
+		if mErr == nil {
+			b.recordInjectedCursor(x, y)
+		}
+		return mErr
+	}
+
+	defer b.invalidateUIACache()
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
@@ -221,9 +271,55 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 				_ = sendMouseFlags(upFlag, 0)
 				return err
 			}
+			b.recordInjectedCursor(ix, iy)
 			if err := sleepCtx(ctx, 7*time.Millisecond); err != nil {
 				_ = sendMouseFlags(upFlag, 0)
 				return err
+			}
+		}
+		return sendMouseFlags(upFlag, 0)
+	case "drag_path":
+		if len(req.Path) < 2 {
+			return errors.New("drag_path requires at least 2 points in path")
+		}
+		if err := moveTo(req.Path[0].X, req.Path[0].Y); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := sendMouseFlags(downFlag, 0); err != nil {
+			return err
+		}
+		vx, vy, vw, vh := getVirtualScreenBounds()
+		for seg := 1; seg < len(req.Path); seg++ {
+			p0 := req.Path[seg-1]
+			p1 := req.Path[seg]
+			dist := math.Hypot(float64(p1.X-p0.X), float64(p1.Y-p0.Y))
+			segSteps := int(math.Round(dist / 16.0))
+			if segSteps < 2 {
+				segSteps = 2
+			}
+			if segSteps > 20 {
+				segSteps = 20
+			}
+			for i := 1; i <= segSteps; i++ {
+				if err := ctx.Err(); err != nil {
+					_ = sendMouseFlags(upFlag, 0)
+					return err
+				}
+				t := float64(i) / float64(segSteps)
+				ix := int(math.Round(float64(p0.X) + float64(p1.X-p0.X)*t))
+				iy := int(math.Round(float64(p0.Y) + float64(p1.Y-p0.Y)*t))
+				if err := sendMouseMoveInBounds(ix, iy, vx, vy, vw, vh); err != nil {
+					_ = sendMouseFlags(upFlag, 0)
+					return err
+				}
+				b.recordInjectedCursor(ix, iy)
+				if err := sleepCtx(ctx, 4*time.Millisecond); err != nil {
+					_ = sendMouseFlags(upFlag, 0)
+					return err
+				}
 			}
 		}
 		return sendMouseFlags(upFlag, 0)
@@ -238,8 +334,19 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 			delta = -3
 		}
 		return sendMouseFlags(mouseEventFWheel, uint32(int32(delta*wheelDelta)))
+	case "hscroll":
+		if req.X != 0 || req.Y != 0 {
+			if err := moveTo(req.X, req.Y); err != nil {
+				return err
+			}
+		}
+		delta := req.Delta
+		if delta == 0 {
+			delta = 3
+		}
+		return sendMouseFlags(mouseEventFHWheel, uint32(int32(delta*wheelDelta)))
 	default:
-		return fmt.Errorf("unsupported mouse action %q (use move, click, double_click, right_click, middle_click, down, up, drag, or scroll)", req.Action)
+		return fmt.Errorf("unsupported mouse action %q (use move, click, double_click, right_click, middle_click, down, up, drag, drag_path, scroll, or hscroll)", req.Action)
 	}
 }
 
@@ -398,6 +505,10 @@ func formatSendInputError(kind string, sent, want int, err error) error {
 
 // KeyboardAction sends Unicode text, single key presses, or multi-key combos via Win32 SendInput.
 func (b *windowsBackend) KeyboardAction(ctx context.Context, req KeyboardActionRequest) error {
+	if err := b.checkHumanAutoYield(); err != nil {
+		return err
+	}
+	defer b.invalidateUIACache()
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "type_text":

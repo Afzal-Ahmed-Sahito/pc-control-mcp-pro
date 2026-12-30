@@ -54,8 +54,11 @@ var (
 	procCoUninitialize   = ole32.NewProc("CoUninitialize")
 	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
 
-	procSysFreeString = oleaut32.NewProc("SysFreeString")
-	procSysStringLen  = oleaut32.NewProc("SysStringLen")
+	procSysFreeString  = oleaut32.NewProc("SysFreeString")
+	procSysStringLen   = oleaut32.NewProc("SysStringLen")
+	procSysAllocString = oleaut32.NewProc("SysAllocString")
+	procVariantClear   = oleaut32.NewProc("VariantClear")
+	procClientToScreen = user32.NewProc("ClientToScreen")
 )
 
 const (
@@ -94,22 +97,49 @@ type processMemoryCounters struct {
 	PeakPagefileUsage          uintptr
 }
 
+type uiaCacheKey struct {
+	hwnd            uintptr
+	maxElements     int
+	interactiveOnly bool
+	query           string
+}
+
+type uiaCacheEntry struct {
+	key   uiaCacheKey
+	elems []UIElement
+	title string
+	at    time.Time
+}
+
 type windowsBackend struct {
-	smoothMouse atomic.Bool
+	smoothMouse    atomic.Bool
+	humanAutoYield atomic.Bool
+
+	yieldMu    sync.Mutex
+	hasInjPos  bool
+	lastInjX   int32
+	lastInjY   int32
+	lastInjAt  time.Time
 
 	displayMu  sync.Mutex
 	displays   []DisplayInfo
 	displaysAt time.Time
 
+	uiaCacheMu sync.Mutex
+	uiaCache   uiaCacheEntry
+
 	capture captureCache
+	dxgi    dxgiCapturer
 	comUIA  comUIAWorker
 	uia     uiaWorker
+	ocr     winrtOCRWorker
 }
 
 // New returns the native Windows Platform implementation (pure Go Win32 syscalls, no CGo).
 func New() Platform {
 	b := &windowsBackend{}
 	b.smoothMouse.Store(true)
+	b.humanAutoYield.Store(false)
 	return b
 }
 
@@ -117,10 +147,104 @@ func (b *windowsBackend) SetSmoothMouse(enabled bool) {
 	b.smoothMouse.Store(enabled)
 }
 
+func (b *windowsBackend) SetHumanAutoYield(enabled bool) {
+	b.humanAutoYield.Store(enabled)
+	if !enabled {
+		b.yieldMu.Lock()
+		b.hasInjPos = false
+		b.yieldMu.Unlock()
+	}
+}
+
+func (b *windowsBackend) invalidateUIACache() {
+	b.uiaCacheMu.Lock()
+	b.uiaCache = uiaCacheEntry{}
+	b.uiaCacheMu.Unlock()
+}
+
+func (b *windowsBackend) recordInjectedCursor(x, y int) {
+	b.yieldMu.Lock()
+	b.hasInjPos = true
+	b.lastInjX = int32(x)
+	b.lastInjY = int32(y)
+	b.lastInjAt = time.Now()
+	b.yieldMu.Unlock()
+}
+
+// checkHumanAutoYield detects whether the physical user moved the mouse significantly
+// (>45 px) away from where our AI last placed it during an active automation window.
+func (b *windowsBackend) checkHumanAutoYield() error {
+	if !b.humanAutoYield.Load() {
+		return nil
+	}
+	b.yieldMu.Lock()
+	has := b.hasInjPos
+	lx, ly := b.lastInjX, b.lastInjY
+	lat := b.lastInjAt
+	b.yieldMu.Unlock()
+
+	if !has || time.Since(lat) > 2500*time.Millisecond {
+		return nil
+	}
+	var cur cursorPoint
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur))); r == 0 {
+		return nil
+	}
+	dx := int64(cur.X - lx)
+	dy := int64(cur.Y - ly)
+	if dx*dx+dy*dy > 45*45 {
+		b.yieldMu.Lock()
+		b.hasInjPos = false
+		b.yieldMu.Unlock()
+		return ErrHumanYield
+	}
+	return nil
+}
+
+// CursorInfo returns the physical cursor coordinates and active text caret rectangle if available.
+func (b *windowsBackend) CursorInfo(_ context.Context) (*CursorInfo, error) {
+	var cur cursorPoint
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur))); r == 0 {
+		return nil, errors.New("GetCursorPos failed")
+	}
+	info := &CursorInfo{
+		X: int(cur.X),
+		Y: int(cur.Y),
+	}
+	fgHwnd, _, _ := procGetForegroundWindow.Call()
+	if fgHwnd != 0 {
+		info.FocusedWindowHandle = uint64(fgHwnd)
+		var pid uint32
+		tid, _, _ := procGetWindowThreadProcessId.Call(fgHwnd, uintptr(unsafe.Pointer(&pid)))
+		if tid != 0 {
+			var gti guiThreadInfo
+			gti.CBSize = uint32(unsafe.Sizeof(gti))
+			if r, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&gti))); r != 0 {
+				if gti.HwndFocus != 0 {
+					info.FocusedWindowHandle = uint64(gti.HwndFocus)
+				}
+				if gti.HwndCaret != 0 && (gti.RCCaret.Right > gti.RCCaret.Left || gti.RCCaret.Bottom > gti.RCCaret.Top) {
+					pt := cursorPoint{X: gti.RCCaret.Left, Y: gti.RCCaret.Top}
+					if ok, _, _ := procClientToScreen.Call(gti.HwndCaret, uintptr(unsafe.Pointer(&pt))); ok != 0 {
+						info.CaretAvailable = true
+						info.CaretX = int(pt.X)
+						info.CaretY = int(pt.Y)
+						info.CaretWidth = int(gti.RCCaret.Right - gti.RCCaret.Left)
+						info.CaretHeight = int(gti.RCCaret.Bottom - gti.RCCaret.Top)
+					}
+				}
+			}
+		}
+	}
+	return info, nil
+}
+
 func (b *windowsBackend) Close() error {
+	b.dxgi.close()
 	b.capture.close()
 	b.comUIA.close()
 	b.uia.close()
+	b.ocr.close()
 	return nil
 }
 

@@ -183,6 +183,32 @@ func (b *linuxBackend) SetSmoothMouse(enabled bool) {
 	b.smoothMouse.Store(enabled)
 }
 
+func (b *linuxBackend) SetHumanAutoYield(_ bool) {}
+
+func (b *linuxBackend) ClipboardImageGet(_ context.Context) ([]byte, int, int, error) {
+	return nil, 0, 0, ErrUnsupported
+}
+
+func (b *linuxBackend) ClipboardImageSet(_ context.Context, _ []byte) error {
+	return ErrUnsupported
+}
+
+func (b *linuxBackend) ClipboardFilesGet(_ context.Context) ([]string, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) RecognizeOCR(_ context.Context, _ []byte, _, _ int, _, _ float64) (*OCRResult, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) CursorInfo(_ context.Context) (*CursorInfo, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) UIAction(_ context.Context, _ UIActionRequest) (*UIActionResult, error) {
+	return nil, ErrUnsupported
+}
+
 func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err

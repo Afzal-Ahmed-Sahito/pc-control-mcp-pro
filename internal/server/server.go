@@ -18,18 +18,18 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/fs"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/gui"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/shell"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/system"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools/window"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/auth"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools/fs"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools/gui"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools/shell"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools/system"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools/window"
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "0.4.1-dev"
+var Version = "1.0.0"
 
 func init() {
 	info, ok := debug.ReadBuildInfo()
@@ -58,14 +58,14 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 		deps.Registry = tools.NewRegistry()
 	}
 	srv := mcp.NewServer(&mcp.Implementation{
-		Name:        "gemini-pc-mcp",
-		Title:       "PC Control",
-		Description: "Full-control host-computer MCP server for shell, files, screen vision, mouse/keyboard, and window management.",
+		Name:        "pc-control-mcp-pro",
+		Title:       "PC Control Pro",
+		Description: "Supercharged pure-Go Windows & Linux PC Control MCP server with Set-of-Mark visual grounding, native Windows WinRT OCR, UIA control pattern invocation, GPU-safe DXGI capture, smart event-driven waiting, rich image clipboard, window snapping, and Human Auto-Yield.",
 		Version:     Version,
-		WebsiteURL:  "https://github.com/Waddah0-0/gemini-pc-mcp",
+		WebsiteURL:  "https://github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Full-control host computer MCP server. Provides shell execution & interactive sessions, process management, filesystem read/write/edit/search/manage, screen vision, mouse/keyboard input, gui_batch multi-step automation (prefer gui_batch with capture_after=true for multi-click/type workflows), batch_read for combining read-only calls without prompts and batch for combining write/mixed calls in one turn (saves quota and roundtrips), native accessibility inspection where supported, window/app management, clipboard, notifications, and media control. Linux desktop control requires an X11 session; Linux UI inspection uses AT-SPI when exposed by the desktop and application.",
+		Instructions: "Supercharged full-control host computer MCP server (pc-control-mcp-pro). Use screen_capture(annotate=true) for numbered Set-of-Mark visual grounding and click directly via ui_click(mark_id=...) or ui_action(mark_id=..., action=invoke|set_value|toggle|select|expand|collapse|scroll_into_view). Use ocr_click for games/Canvas/non-UIA apps (powered by zero-dependency native Windows WinRT OCR). Use wait_for(condition=ui_element|window|ocr_text|screen_change|screen_settle) instead of brittle sleeps. Prefer gui_batch(capture_after=true, annotate=true) for multi-step UI workflows and batch_read/batch to cut roundtrips. Also supports GPU-safe DXGI capture (prefer_dxgi=true), skip_if_unchanged frame-diffing, rich image/file clipboard, window snapping/topmost, horizontal scroll, modifier-mouse combos, polyline drag_path, shell sessions, and filesystem tools.",
 		// Tools and resources are static for the lifetime of the server, so clients that support
 		// MCP list caching can avoid refetching them while the daemon runs.
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {

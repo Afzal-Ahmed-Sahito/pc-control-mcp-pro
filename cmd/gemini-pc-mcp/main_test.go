@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/auth"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
 func TestCmdInitCreateAndForce(t *testing.T) {

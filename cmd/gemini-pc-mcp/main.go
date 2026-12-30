@@ -20,15 +20,15 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/overlay"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/server"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/tray"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/tunnel"
-	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/auth"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/overlay"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/platform"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/server"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/tray"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/tunnel"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
 func main() {
@@ -103,6 +103,7 @@ func cmdStart(args []string) error {
 	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN; prefer GEMINI_PC_MCP_PASSPHRASE or config.yaml to avoid CLI exposure)")
 	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay while Gemini controls your PC")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
+	autoYield := fs.Bool("auto-yield", false, "Automatically yield AI input when the user physically moves the mouse")
 	enableTray := fs.Bool("tray", false, "Show system tray controls when supported by the platform")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -154,6 +155,10 @@ func cmdStart(args []string) error {
 		f := false
 		cfg.UI.SmoothMouse = &f
 	}
+	if *autoYield {
+		t := true
+		cfg.UI.HumanAutoYield = &t
+	}
 	if *enableTray {
 		t := true
 		cfg.UI.TrayEnabled = &t
@@ -166,6 +171,7 @@ func cmdStart(args []string) error {
 	defer plat.Close()
 	_ = plat.InitDPI()
 	plat.SetSmoothMouse(cfg.UI.SmoothMouseActive())
+	plat.SetHumanAutoYield(cfg.UI.HumanAutoYieldActive())
 
 	pol, err := policy.New(cfg.Policy)
 	if err != nil {

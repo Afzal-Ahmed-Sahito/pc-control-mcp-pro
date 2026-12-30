@@ -10,8 +10,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
-	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/config"
+	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/internal/policy"
 )
 
 func TestRunBatchSkipsImagesOnErrorSubcall(t *testing.T) {
