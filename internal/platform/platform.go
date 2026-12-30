@@ -223,6 +223,71 @@ type VirtualDesktopResult struct {
 	Status           string `json:"status"`
 }
 
+// WindowSendRequest sends background input messages directly to a window without stealing focus or cursor.
+type WindowSendRequest struct {
+	Handle        uint64
+	TitleContains string
+	Action        string // click, double_click, right_click, scroll, key_press, type_text
+	X             int    // window client-area X coordinate (for click/scroll)
+	Y             int    // window client-area Y coordinate (for click/scroll)
+	Delta         int    // wheel notches (for scroll)
+	Key           string // key name (for key_press)
+	Text          string // exact Unicode text (for type_text via WM_CHAR)
+}
+
+// UIReadTextOptions configures exact zero-OCR text extraction via UI Automation.
+type UIReadTextOptions struct {
+	WindowHandle  uint64
+	SelectionOnly bool
+	MaxChars      int
+}
+
+// UIReadTextResult holds exact text extracted from a window via UIA TextPattern or text tree.
+type UIReadTextResult struct {
+	WindowTitle string `json:"window_title"`
+	Text        string `json:"text"`
+	Method      string `json:"method"` // uia_text_pattern, uia_selection, or uia_tree
+	Truncated   bool   `json:"truncated,omitempty"`
+}
+
+// PixelInspectResult reports exact RGB/HEX color at a screen point or averaged over a region.
+type PixelInspectResult struct {
+	X         int     `json:"x"`
+	Y         int     `json:"y"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+	R         uint8   `json:"r"`
+	G         uint8   `json:"g"`
+	B         uint8   `json:"b"`
+	Hex       string  `json:"hex"`
+	Luminance float64 `json:"luminance"`
+}
+
+// InstalledApp describes an installed desktop or Store application with its exact launch target.
+type InstalledApp struct {
+	Name         string `json:"name"`
+	LaunchTarget string `json:"launch_target"`
+	Source       string `json:"source"` // start_menu, uwp, or registry
+	Publisher    string `json:"publisher,omitempty"`
+	Version      string `json:"version,omitempty"`
+}
+
+// FastFileMatch describes a single file match from Windows Search Index.
+type FastFileMatch struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	Size     int64  `json:"size,omitempty"`
+	Modified string `json:"modified,omitempty"`
+}
+
+// RegistryReadResult holds safely queried Windows Registry values and subkeys.
+type RegistryReadResult struct {
+	Hive    string         `json:"hive"`
+	SubKey  string         `json:"sub_key"`
+	Values  map[string]any `json:"values,omitempty"`
+	SubKeys []string       `json:"sub_keys,omitempty"`
+}
+
 // UIElement represents an element from the OS accessibility tree.
 type UIElement struct {
 	MarkID       int      `json:"mark_id,omitempty"`
@@ -342,9 +407,17 @@ type Platform interface {
 	// Windows, Apps & UI Automation
 	ListWindows(ctx context.Context, filter string) ([]WindowInfo, error)
 	ManageWindow(ctx context.Context, req WindowManageRequest) (*WindowInfo, error)
+	SendToWindow(ctx context.Context, req WindowSendRequest) error
 	LaunchApp(ctx context.Context, target, args, workingDir string) error
+	ListInstalledApps(ctx context.Context, filter string, limit int) ([]InstalledApp, error)
 	InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error)
 	UIAction(ctx context.Context, req UIActionRequest) (*UIActionResult, error)
+	ReadUIText(ctx context.Context, opts UIReadTextOptions) (*UIReadTextResult, error)
+
+	// Screen Pixel, Fast Index Search & Registry
+	InspectPixel(ctx context.Context, x, y, w, h int) (*PixelInspectResult, error)
+	FastFileSearch(ctx context.Context, query, scope string, limit int) ([]FastFileMatch, error)
+	ReadRegistry(ctx context.Context, hive, subKey, valueName string) (*RegistryReadResult, error)
 
 	// Notifications, Media, Audio Mixer, Hardware Monitor, Virtual Desktops, Recycle Bin & Power
 	Notify(ctx context.Context, title, message string) error

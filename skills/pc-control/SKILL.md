@@ -1,30 +1,33 @@
 ---
 name: pc-control-pro
-description: Best-practice playbook for controlling Windows/Linux PCs with pc-control-mcp-pro (v1.1.0) — Set-of-Mark visual grounding, native Windows WinRT OCR, direct UIA pattern invocation, icon template matching, diff-only screenshots, smart waits, per-app audio mixer, hardware monitor, rich clipboard, window snapping, and reusable macros.
+description: Elite playbook for controlling Windows/Linux PCs with pc-control-mcp-pro (v2.0.0, 54 tools) — 1-call parallel desktop_snapshot, ~40ms clipboard-preserving paste_text, zero-OCR ui_read_text, background focus-free window_send, fuzzy/near_text/scroll_to_find smart clicking, Set-of-Mark grounding, native Windows WinRT OCR, icon template matching, diff-only screenshots, smart waits, app discovery, Windows Search Index lookup, pixel color inspector, registry reader, per-app audio mixer, hardware/ports monitor, clipboard history, and saved macros.
 ---
 
-# PC Control Pro Playbook
+# PC Control Pro v2.0.0 Playbook
 
-Follow these rules whenever using the `pc-control` MCP server (`pc-control-mcp-pro` v1.1.0) for maximum speed, accuracy, and minimal wasted turns:
+Follow these rules whenever using the `pc-control` MCP server (`pc-control-mcp-pro` v2.0.0) for maximum speed, zero-miss accuracy, and minimal interruption to the user:
 
-## 1. Pick the Fastest, Most Accurate Tool First
-- **Background work (files, git, scripts, processes, ports):** Stay silent and invisible — use `fs_*`, `shell_exec`, `process_list`, `system_monitor`, and `batch_read` / `batch`. Never click around in File Explorer or a terminal GUI when a shell/filesystem tool can do it directly.
-- **Visual GUI navigation:** Call `screen_capture(annotate=true, annotate_mode="uia")` (or `"hybrid"` for apps with mixed UIA + canvas text) to get numbered Set-of-Mark badges (`[1]`, `[2]`, …). Then click directly by ID via **`ui_click(mark_id=14)`** or **`gui_batch`** with `{"type": "mark_click", "mark_id": 14}`. Never guess raw pixel coordinates when a mark ID or UIA element exists.
-- **Direct control without fighting the cursor:** Prefer **`ui_action`** (`invoke`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `scroll_into_view`) for reliable button clicks, exact Unicode text entry, and checkbox toggles — especially on occluded windows or complex forms. Pass `fallback_to_click: true` if a control might not expose the pattern.
-- **Games, Blender, Canvas/OpenGL, remote desktops (no UIA tree):**
-  - For visible words/labels: use **`ocr_click(text="Export Now")`** (powered by built-in Windows 10/11 WinRT OCR, zero installs).
-  - For unlabeled icons/buttons: use **`image_click(template_path=...)`** to locate and click the exact icon.
-- **GPU/DirectX/Electron windows showing black frames:** Pass `prefer_dxgi=true` on `screen_capture`, `ocr_click`, or `image_click`.
+## 1. Zero-GUI First (Fastest & Invisible)
+- **Files, scripts, git, processes, ports, settings:** Use `fs_*`, `shell_exec`, `file_search_fast` (instant Windows Search Index lookup), `system_monitor` (CPU, RAM, battery, Wi-Fi, listening ports), `registry_read`, `audio_mixer`, and `app_list` (discovers desktop + Microsoft Store AppIDs so `app_launch` never guesses wrong names).
+- **Reading text from any app:** Call **`ui_read_text`** instead of taking a screenshot + OCR! It extracts 100% exact, typo-free text (code, chats, emails, terminals, dialogs, or `selection_only=true`) directly via UIA `TextPattern` in <15ms.
+- **Background window automation (don't steal the user's mouse!):** When clicking, scrolling, or typing into a background Win32 window, try **`window_send`** (`click`, `scroll`, `key_press`, `type_text`) or **`ui_action`** (`invoke`, `set_value`, `toggle`, `select`) before hijacking focus.
 
-## 2. Save Roundtrips & Vision Tokens
-- **Batch reads:** Group independent read-only calls (`window_list`, `system_monitor`, `fs_list`, `ui_inspect`) in **`batch_read`**.
-- **Batch GUI actions:** Chain multi-step clicks/typing/shortcuts in **`gui_batch`** (`mark_click`, `ui_action`, `ocr_click`, `type_text`, `key_combo`) with `capture_after=true` and `annotate=true`.
-- **Avoid redundant full screenshots:** Use **`skip_if_unchanged=true`** or **`diff_only=true`** on follow-up `screen_capture` calls to receive only the changed crop region (coordinates still auto-map 1:1).
-- **Never guess sleeps:** Use **`wait_for`** (`condition="ui_element" | "window" | "ocr_text" | "screen_change" | "screen_settle"`) instead of hardcoded `sleep` delays.
-- **Save repeated routines:** When the user asks to repeat a multi-step setup often, save it with **`macro_save`** (using `{{param}}` placeholders if needed) and replay it in one call via **`macro_run`**.
+## 2. One-Call Observation & 250x Faster Input
+- **Observe in 1 turn:** Start GUI tasks with **`desktop_snapshot`** instead of calling `window_list` + `screen_capture` + `ui_inspect` + `cursor_info` separately. It runs all of them in parallel and returns numbered Set-of-Mark badges (`[1]`, `[2]`, …) ready for immediate `mark_id` clicks.
+- **Type long text in 40ms:** For anything longer than a few characters (messages, code, URLs, paragraphs, emojis), ALWAYS prefer **`paste_text`** (or `gui_batch` `{"type": "paste_text", ...}`) over character-by-character `type_text`! It automatically saves and restores the user's clipboard.
+- **Chain everything in `gui_batch` v2:** Combine `window_focus`, `wait_window`, `mark_click`, `ui_click` (with `near_text` / `scroll_to_find`), `ui_action`, `paste_text`, `ocr_click`, `image_click`, and `wait_settle` with `capture_after=true, annotate=true` into a single roundtrip!
 
-## 3. Desktop, Audio, Clipboard & Safety
-- **Window layout:** Use `window_manage` with `snap_left`, `snap_right`, `snap_top_left/right`, `snap_bottom_left/right`, `center`, `topmost`, `set_opacity`, `click_through`, or `move_to_display`. Use **`desktop_manage`** for Windows Virtual Desktops.
-- **Images & Explorer files:** Use **`clipboard_image_get`**, **`clipboard_image_set`** (paste images directly into Paint/WhatsApp/Discord/PowerPoint), and **`clipboard_files_get`**.
-- **Audio & Diagnostics:** Use **`audio_mixer`** to inspect or mute individual apps (e.g. Chrome/Discord) or set exact master volume. Use **`system_monitor`** for live CPU %, battery, Wi-Fi, and listening TCP ports (`port_filter=3000`).
-- **Respect user takeover:** If a tool returns `ErrUserCancelled` (`Esc` brake) or `ErrHumanYield` (user physically moved the mouse), stop immediately and ask the user before resuming.
+## 3. Self-Healing Grounding (Never Guess Blind Coordinates)
+- **Normal Windows / Electron / Browser UI:** Click by `mark_id` from `desktop_snapshot` / `screen_capture(annotate=true)`, OR use `ui_click` with **`near_text`** (disambiguates duplicate buttons like *"Delete near Drafts"*), **`occurrence`**, **`scroll_to_find=true`** (auto-scrolls offscreen buttons into view), and built-in fuzzy matching.
+- **Games, Blender, Canvas/OpenGL, remote desktops:**
+  - Visible text → **`ocr_click(text="...")`** (built-in Windows 10/11 WinRT OCR, zero installs).
+  - Unlabeled icons → **`image_click(template_path=...)`**.
+  - Status dots / color checks → **`pixel_inspect(x, y)`** (exact RGB/HEX/luminance).
+  - Black GPU frames → pass **`prefer_dxgi=true`**.
+
+## 4. Save Tokens, Time & Respect User Takeover
+- Use **`screen_capture(diff_only=true)`** or **`skip_if_unchanged=true`** on follow-up checks to receive only the changed region.
+- Use **`wait_for`** (`ui_element`, `window`, `ocr_text`, `screen_change`, `screen_settle`) instead of hardcoded sleeps.
+- Save repeated routines with **`macro_save`** (with `{{param}}` placeholders) and replay them in 1 call via **`macro_run`**.
+- Use **`clipboard_image_get/set`**, **`clipboard_files_get`**, and **`clipboard_history`** (recover any overwritten clipboard item).
+- If a tool returns `ErrUserCancelled` (`Esc` brake — works even with `--no-overlay`) or `ErrHumanYield` (user moved their mouse), **stop immediately** and ask the user before resuming.

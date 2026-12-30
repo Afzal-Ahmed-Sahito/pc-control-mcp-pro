@@ -92,6 +92,7 @@ func registerClipboardGet(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return clipboardGetOutput{}, err
 		}
+		recordClipboardHistory(text)
 		return clipboardGetOutput{Text: capClipboardText(deps, text)}, nil
 	})
 }
@@ -120,6 +121,7 @@ func registerClipboardSet(srv *mcp.Server, deps tools.Dependencies) {
 		if err := deps.Platform.ClipboardSet(ctx, in.Text); err != nil {
 			return clipboardSetOutput{}, err
 		}
+		recordClipboardHistory(in.Text)
 		return clipboardSetOutput{Length: len(in.Text), Status: "copied"}, nil
 	})
 }

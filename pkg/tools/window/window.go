@@ -22,8 +22,10 @@ import (
 func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerWindowList(srv, deps)
 	registerWindowManage(srv, deps)
+	registerWindowSend(srv, deps)
 	registerDesktopManage(srv, deps)
 	registerAppLaunch(srv, deps)
+	registerAppList(srv, deps)
 	registerResources(srv, deps)
 }
 
@@ -133,6 +135,83 @@ func registerDesktopManage(srv *mcp.Server, deps tools.Dependencies) {
 			Action:       in.Action,
 			WindowHandle: in.WindowHandle,
 		})
+	})
+}
+
+type windowSendInput struct {
+	Handle        uint64 `json:"handle,omitempty" jsonschema:"Target window handle (from window_list)"`
+	TitleContains string `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name"`
+	Action        string `json:"action" jsonschema:"Background input action: click, double_click, right_click, scroll, key_press, or type_text"`
+	X             int    `json:"x,omitempty" jsonschema:"Window client-area X coordinate (for click/scroll)"`
+	Y             int    `json:"y,omitempty" jsonschema:"Window client-area Y coordinate (for click/scroll)"`
+	Delta         int    `json:"delta,omitempty" jsonschema:"Scroll wheel notches (for scroll, default -3)"`
+	Key           string `json:"key,omitempty" jsonschema:"Key name (for key_press)"`
+	Text          string `json:"text,omitempty" jsonschema:"Unicode text to send via WM_CHAR (for type_text)"`
+}
+
+type windowSendOutput struct {
+	Action string `json:"action"`
+	Status string `json:"status"`
+}
+
+func registerWindowSend(srv *mcp.Server, deps tools.Dependencies) {
+	tools.Register(srv, deps, &mcp.Tool{
+		Name:        "window_send",
+		Title:       "Send Background Input to Window",
+		Description: "Send mouse clicks, scrolling, key presses, or Unicode text directly to a background window via Win32 messages WITHOUT focusing it or moving the user's physical mouse cursor.",
+		InputSchema: tools.InputSchemaWithEnums[windowSendInput](map[string][]any{
+			"action": {"click", "double_click", "right_click", "scroll", "key_press", "type_text"},
+		}),
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: tools.BoolPtr(true),
+			OpenWorldHint:   tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, in windowSendInput) (windowSendOutput, error) {
+		if err := deps.Platform.SendToWindow(ctx, platform.WindowSendRequest{
+			Handle:        in.Handle,
+			TitleContains: in.TitleContains,
+			Action:        in.Action,
+			X:             in.X,
+			Y:             in.Y,
+			Delta:         in.Delta,
+			Key:           in.Key,
+			Text:          in.Text,
+		}); err != nil {
+			return windowSendOutput{}, err
+		}
+		return windowSendOutput{Action: in.Action, Status: "sent"}, nil
+	})
+}
+
+type appListInput struct {
+	Filter string `json:"filter,omitempty" jsonschema:"Optional case-insensitive substring filter (e.g. chrome, whatsapp, spotify, blender)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum installed apps to return (default 80, max 300)"`
+}
+
+type appListOutput struct {
+	Count int                     `json:"count"`
+	Apps  []platform.InstalledApp `json:"apps"`
+}
+
+func registerAppList(srv *mcp.Server, deps tools.Dependencies) {
+	tools.Register(srv, deps, &mcp.Tool{
+		Name:        "app_list",
+		Title:       "List Installed Desktop & Store Apps",
+		Description: "Discover installed Windows desktop applications and Microsoft Store (UWP) apps with their exact launch_target paths/AppIDs so app_launch opens any app reliably without guessing executable names.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:  true,
+			OpenWorldHint: tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, in appListInput) (appListOutput, error) {
+		apps, err := deps.Platform.ListInstalledApps(ctx, in.Filter, in.Limit)
+		if err != nil {
+			return appListOutput{}, err
+		}
+		if apps == nil {
+			apps = make([]platform.InstalledApp, 0)
+		}
+		return appListOutput{Count: len(apps), Apps: apps}, nil
 	})
 }
 

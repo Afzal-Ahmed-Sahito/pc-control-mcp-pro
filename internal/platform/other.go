@@ -113,6 +113,22 @@ func (b *otherBackend) SystemMonitor(_ context.Context, _ int, _ string) (*Syste
 func (b *otherBackend) ManageVirtualDesktop(_ context.Context, _ VirtualDesktopRequest) (*VirtualDesktopResult, error) {
 	return nil, ErrUnsupported
 }
+func (b *otherBackend) SendToWindow(_ context.Context, _ WindowSendRequest) error { return ErrUnsupported }
+func (b *otherBackend) ListInstalledApps(_ context.Context, _ string, _ int) ([]InstalledApp, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) ReadUIText(_ context.Context, _ UIReadTextOptions) (*UIReadTextResult, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) InspectPixel(_ context.Context, _, _, _, _ int) (*PixelInspectResult, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) FastFileSearch(_ context.Context, _, _ string, _ int) ([]FastFileMatch, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) ReadRegistry(_ context.Context, _, _, _ string) (*RegistryReadResult, error) {
+	return nil, ErrUnsupported
+}
 func (b *otherBackend) RecyclePath(_ context.Context, _ string) error         { return ErrUnsupported }
 func (b *otherBackend) PowerAction(_ context.Context, _ string, _ int) error  { return ErrUnsupported }
 func (b *otherBackend) Close() error                                          { return nil }

@@ -21,6 +21,7 @@ func registerProTools(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 	registerImageClick(srv, deps, state)
 	registerWaitFor(srv, deps, state)
 	registerCursorInfo(srv, deps)
+	registerV2Tools(srv, deps, state)
 }
 
 type uiActionInput struct {

@@ -411,18 +411,23 @@ func TestReadOnlyProfileHidesDisallowedTools(t *testing.T) {
 	for _, tl := range listRes.Tools {
 		seen[tl.Name] = true
 	}
-	for _, hidden := range []string{"batch", "fs_write", "fs_edit", "fs_manage", "shell_exec", "shell_session_start", "mouse_action", "keyboard_action", "gui_batch", "app_launch", "process_kill"} {
+	for _, hidden := range []string{"batch", "fs_write", "fs_edit", "fs_manage", "shell_exec", "shell_session_start", "mouse_action", "keyboard_action", "paste_text", "gui_batch", "app_launch", "process_kill", "window_send", "ui_action", "ocr_click", "image_click", "macro_save", "macro_run"} {
 		if seen[hidden] {
 			t.Fatalf("readonly profile should hide %s from tools/list", hidden)
 		}
 	}
-	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "ui_inspect", "screen_capture", "window_list", "batch_read"} {
+	for _, visible := range []string{"fs_read", "fs_list", "fs_search", "ui_inspect", "ui_read_text", "desktop_snapshot", "screen_capture", "window_list", "batch_read", "system_monitor", "app_list", "registry_read"} {
 		if !seen[visible] {
 			t.Fatalf("readonly profile should keep %s in tools/list", visible)
 		}
 	}
-	if len(listRes.Tools) >= 20 {
-		t.Fatalf("expected readonly tools/list to be small, got %d tools", len(listRes.Tools))
+	for _, tl := range listRes.Tools {
+		if tl.Annotations == nil || !tl.Annotations.ReadOnlyHint {
+			t.Fatalf("readonly profile exposed non-readonly tool %s", tl.Name)
+		}
+	}
+	if len(listRes.Tools) >= 35 {
+		t.Fatalf("expected readonly tools/list to remain bounded, got %d tools", len(listRes.Tools))
 	}
 }
 

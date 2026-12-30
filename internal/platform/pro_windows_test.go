@@ -121,6 +121,38 @@ func TestComputeYCbCrFingerprintAndDXGICaptureAndWinRTOCR(t *testing.T) {
 	} else {
 		t.Logf("VirtualDesktop: onCurrent=%v desktopID=%s", vd.OnCurrentDesktop != nil && *vd.OnCurrentDesktop, vd.DesktopID)
 	}
+
+	// 8. Live Pixel Inspector
+	px, err := b.InspectPixel(ctx, 100, 100, 4, 4)
+	if err != nil {
+		t.Fatalf("InspectPixel failed: %v", err)
+	}
+	t.Logf("InspectPixel(100,100 4x4): %s rgb=(%d,%d,%d) lum=%.3f", px.Hex, px.R, px.G, px.B, px.Luminance)
+
+	// 9. Live Registry Reader (read-only OS product name)
+	reg, err := b.ReadRegistry(ctx, "HKLM", `SOFTWARE\Microsoft\Windows NT\CurrentVersion`, "ProductName")
+	if err != nil {
+		t.Fatalf("ReadRegistry failed: %v", err)
+	}
+	t.Logf("ReadRegistry: %+v", reg.Values)
+
+	// 10. Live Installed Apps Discovery
+	apps, err := b.ListInstalledApps(ctx, "", 20)
+	if err != nil {
+		t.Fatalf("ListInstalledApps failed: %v", err)
+	}
+	if len(apps) == 0 {
+		t.Fatal("expected at least 1 installed app on Windows")
+	}
+	t.Logf("ListInstalledApps: found %d sample apps (first=%q -> %q)", len(apps), apps[0].Name, apps[0].LaunchTarget)
+
+	// 11. Live UIA Text Extraction
+	rt, err := b.ReadUIText(ctx, UIReadTextOptions{MaxChars: 400})
+	if err != nil {
+		t.Logf("ReadUIText note: %v", err)
+	} else {
+		t.Logf("ReadUIText(method=%s, win=%q): %q", rt.Method, rt.WindowTitle, truncatePreview(rt.Text, 80))
+	}
 }
 
 func truncatePreview(s string, n int) string {

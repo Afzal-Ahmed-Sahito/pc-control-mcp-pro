@@ -29,7 +29,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "1.1.0"
+var Version = "2.0.0"
 
 func init() {
 	info, ok := debug.ReadBuildInfo()
@@ -65,7 +65,7 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 		WebsiteURL:  "https://github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Supercharged full-control host computer MCP server (pc-control-mcp-pro). Use screen_capture(annotate=true) for numbered Set-of-Mark visual grounding and click directly via ui_click(mark_id=...) or ui_action(mark_id=..., action=invoke|set_value|toggle|select|expand|collapse|scroll_into_view). Use ocr_click for games/Canvas/non-UIA apps (powered by zero-dependency native Windows WinRT OCR). Use wait_for(condition=ui_element|window|ocr_text|screen_change|screen_settle) instead of brittle sleeps. Prefer gui_batch(capture_after=true, annotate=true) for multi-step UI workflows and batch_read/batch to cut roundtrips. Also supports GPU-safe DXGI capture (prefer_dxgi=true), skip_if_unchanged frame-diffing, rich image/file clipboard, window snapping/topmost, horizontal scroll, modifier-mouse combos, polyline drag_path, shell sessions, and filesystem tools.",
+		Instructions: "Supercharged pure-Go Windows & Linux PC Control MCP server (pc-control-mcp-pro v2.0.0, 54 tools). Start GUI workflows with desktop_snapshot (parallel 1-call windows + Set-of-Mark screenshot + focused control + cursor) and click by mark_id via ui_click/ui_action/gui_batch. Use paste_text for instant ~40ms clipboard-preserving text entry (250x faster than typing). Use ui_read_text for 100% exact zero-OCR window text reading. Use window_send to click/type into background windows without stealing focus or moving the mouse. Use ui_click(near_text=..., scroll_to_find=true) for disambiguated/offscreen controls, ocr_click for non-UIA apps, image_click for unlabeled icons, screen_capture(diff_only=true) to save tokens, wait_for instead of sleeps, app_list + file_search_fast + system_monitor + audio_mixer + pixel_inspect + registry_read + clipboard_history + macro_save/macro_run.",
 		// Tools and resources are static for the lifetime of the server, so clients that support
 		// MCP list caching can avoid refetching them while the daemon runs.
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {

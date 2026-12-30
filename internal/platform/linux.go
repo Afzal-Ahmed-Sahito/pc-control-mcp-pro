@@ -221,6 +221,30 @@ func (b *linuxBackend) ManageVirtualDesktop(_ context.Context, _ VirtualDesktopR
 	return nil, ErrUnsupported
 }
 
+func (b *linuxBackend) SendToWindow(_ context.Context, _ WindowSendRequest) error {
+	return ErrUnsupported
+}
+
+func (b *linuxBackend) ListInstalledApps(_ context.Context, _ string, _ int) ([]InstalledApp, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) ReadUIText(_ context.Context, _ UIReadTextOptions) (*UIReadTextResult, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) InspectPixel(_ context.Context, _, _, _, _ int) (*PixelInspectResult, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) FastFileSearch(_ context.Context, _, _ string, _ int) ([]FastFileMatch, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) ReadRegistry(_ context.Context, _, _, _ string) (*RegistryReadResult, error) {
+	return nil, ErrUnsupported
+}
+
 func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -690,27 +690,34 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type batchStep struct {
-	Type         string           `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
-	X            int              `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
-	Y            int              `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
-	EndX         int              `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
-	EndY         int              `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
-	Path         []platform.Point `json:"path,omitempty" jsonschema:"Waypoints [{x,y},...] for drag_path"`
-	Button       string           `json:"button,omitempty" jsonschema:"Mouse button (for drag/drag_path)"`
-	Modifiers    []string         `json:"modifiers,omitempty" jsonschema:"Modifier keys held during mouse step"`
-	Delta        int              `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll/hscroll)"`
-	CoordSpace   string           `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default; physical accepted as alias) or screenshot coordinates"`
-	MarkID       int              `json:"mark_id,omitempty" jsonschema:"Set-of-Mark ID (for mark_click or ui_action)"`
-	Action       string           `json:"action,omitempty" jsonschema:"Sub-action for mark_click/ocr_click (click, double_click, right_click) or ui_action (invoke, set_value, toggle, select, expand, collapse, focus, scroll_into_view)"`
-	Value        string           `json:"value,omitempty" jsonschema:"Text value for ui_action=set_value"`
-	Name         string           `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click, ui_action, and ui_wait)"`
-	ControlType  string           `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_action/ui_wait"`
-	WindowHandle uint64           `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_action/ui_wait/ocr_click"`
-	Text         string           `json:"text,omitempty" jsonschema:"Text to type (for type_text) or OCR phrase (for ocr_click/ocr_wait)"`
-	Occurrence   int              `json:"occurrence,omitempty" jsonschema:"1-based occurrence index for ocr_click (default 1)"`
-	Key          string           `json:"key,omitempty" jsonschema:"Key name (for key_press, key_down, key_up)"`
-	Keys         []string         `json:"keys,omitempty" jsonschema:"Key combination (for key_combo)"`
-	Ms           int              `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep/wait max 10000; for ui_wait/ocr_wait timeout default 5000 max 15000)"`
+	Type          string           `json:"type" jsonschema:"Step type: move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"`
+	X             int              `json:"x,omitempty" jsonschema:"X coordinate (for mouse steps)"`
+	Y             int              `json:"y,omitempty" jsonschema:"Y coordinate (for mouse steps)"`
+	EndX          int              `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
+	EndY          int              `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
+	Path          []platform.Point `json:"path,omitempty" jsonschema:"Waypoints [{x,y},...] for drag_path"`
+	Button        string           `json:"button,omitempty" jsonschema:"Mouse button (for drag/drag_path)"`
+	Modifiers     []string         `json:"modifiers,omitempty" jsonschema:"Modifier keys held during mouse step"`
+	Delta         int              `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll/hscroll)"`
+	CoordSpace    string           `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default; physical accepted as alias) or screenshot coordinates"`
+	MarkID        int              `json:"mark_id,omitempty" jsonschema:"Set-of-Mark ID (for mark_click or ui_action)"`
+	Action        string           `json:"action,omitempty" jsonschema:"Sub-action for mark_click/ocr_click/image_click (click, double_click, right_click) or ui_action (invoke, set_value, toggle, select, expand, collapse, focus, scroll_into_view)"`
+	Value         string           `json:"value,omitempty" jsonschema:"Text value for ui_action=set_value"`
+	Name          string           `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click, ui_action, and ui_wait)"`
+	ControlType   string           `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_action/ui_wait"`
+	NearText      string           `json:"near_text,omitempty" jsonschema:"Optional nearby anchor label to disambiguate duplicate elements in ui_click"`
+	ScrollToFind  bool             `json:"scroll_to_find,omitempty" jsonschema:"Auto-scroll down to locate offscreen elements in ui_click"`
+	TitleContains string           `json:"title_contains,omitempty" jsonschema:"Window title/process substring (for wait_window or window_focus)"`
+	TemplatePath  string           `json:"template_path,omitempty" jsonschema:"Reference icon path (for image_click)"`
+	MinConfidence float64          `json:"min_confidence,omitempty" jsonschema:"Match confidence 0.5-1.0 (for image_click, default 0.80)"`
+	WindowHandle  uint64           `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_action/ui_wait/ocr_click/window_focus"`
+	Text          string           `json:"text,omitempty" jsonschema:"Text to type/paste (for type_text/paste_text) or OCR phrase (for ocr_click/ocr_wait)"`
+	PlainPaste    bool             `json:"plain_paste,omitempty" jsonschema:"Use Ctrl+Shift+V (for paste_text)"`
+	PressEnter    bool             `json:"press_enter,omitempty" jsonschema:"Press Enter after pasting (for paste_text)"`
+	Occurrence    int              `json:"occurrence,omitempty" jsonschema:"1-based occurrence index for ui_click/ocr_click (default 1)"`
+	Key           string           `json:"key,omitempty" jsonschema:"Key name (for key_press, key_down, key_up)"`
+	Keys          []string         `json:"keys,omitempty" jsonschema:"Key combination (for key_combo)"`
+	Ms            int              `json:"ms,omitempty" jsonschema:"Milliseconds to wait (for sleep/wait max 10000; for ui_wait/ocr_wait/wait_window/wait_settle timeout default 5000 max 15000)"`
 }
 
 type guiBatchInput struct {
@@ -727,13 +734,13 @@ type guiBatchInput struct {
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
-const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
+const validGUIBatchStepTypes = "move, click, double_click, right_click, middle_click, drag, drag_path, scroll, hscroll, mark_click, ui_click, ui_action, ui_wait, ocr_click, ocr_wait, image_click, paste_text, wait_window, wait_settle, window_focus, type_text, key_press, key_combo, key_down, key_up, sleep, or wait"
 
 func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 	for idx, step := range actions {
 		kind := strings.ToLower(strings.TrimSpace(step.Type))
 		switch kind {
-		case "sleep", "wait":
+		case "sleep", "wait", "wait_settle":
 		case "move", "click", "double_click", "right_click", "middle_click", "drag", "drag_path", "scroll", "hscroll":
 			if err := validateMouseButton(step.Button); err != nil {
 				return fmt.Errorf("step %d: %w", idx+1, err)
@@ -773,7 +780,19 @@ func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
 			if strings.TrimSpace(step.Text) == "" {
 				return fmt.Errorf("step %d (%s): text is required", idx+1, kind)
 			}
-		case "type_text":
+		case "image_click":
+			if strings.TrimSpace(step.TemplatePath) == "" {
+				return fmt.Errorf("step %d (image_click): template_path is required", idx+1)
+			}
+		case "wait_window":
+			if strings.TrimSpace(step.TitleContains) == "" {
+				return fmt.Errorf("step %d (wait_window): title_contains is required", idx+1)
+			}
+		case "window_focus":
+			if step.WindowHandle == 0 && strings.TrimSpace(step.TitleContains) == "" {
+				return fmt.Errorf("step %d (window_focus): window_handle or title_contains is required", idx+1)
+			}
+		case "type_text", "paste_text":
 		case "key_press", "key_down", "key_up":
 			if err := platform.ValidateKeyName(step.Key); err != nil {
 				return fmt.Errorf("step %d (%s): %w", idx+1, kind, err)
@@ -961,7 +980,14 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 					}
 					cx, cy = mk.CenterX, mk.CenterY
 				} else {
-					el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
+					el, err := findUIElementSmart(ctx, deps.Platform, smartFindOptions{
+						WindowHandle: step.WindowHandle,
+						Name:         step.Name,
+						ControlType:  step.ControlType,
+						NearText:     step.NearText,
+						Occurrence:   step.Occurrence,
+						ScrollToFind: step.ScrollToFind,
+					})
 					if err != nil {
 						return nil, fmt.Errorf("step %d (ui_click %q): %w", idx+1, step.Name, err)
 					}
@@ -1045,6 +1071,59 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 						return nil, ctx.Err()
 					}
 					return nil, fmt.Errorf("step %d (ocr_wait %q): %w", idx+1, step.Text, err)
+				}
+			case "paste_text":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (paste_text)", clientLabel, idx+1, len(in.Actions)))
+				}
+				if _, err := executePasteText(ctx, deps.Platform, step.Text, step.PlainPaste, step.PressEnter, false); err != nil {
+					return nil, fmt.Errorf("step %d (paste_text): %w", idx+1, err)
+				}
+			case "window_focus":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (focus window)", clientLabel, idx+1, len(in.Actions)))
+				}
+				if _, err := deps.Platform.ManageWindow(ctx, platform.WindowManageRequest{
+					Handle:        step.WindowHandle,
+					TitleContains: step.TitleContains,
+					Action:        "focus",
+				}); err != nil {
+					return nil, fmt.Errorf("step %d (window_focus): %w", idx+1, err)
+				}
+			case "wait_window":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (wait_window %s)", clientLabel, idx+1, len(in.Actions), step.TitleContains))
+				}
+				timeoutMs := step.Ms
+				if timeoutMs <= 0 {
+					timeoutMs = 5000
+				}
+				if timeoutMs > 15000 {
+					timeoutMs = 15000
+				}
+				if err := waitForWindowTitle(ctx, deps.Platform, step.TitleContains, timeoutMs); err != nil {
+					return nil, fmt.Errorf("step %d (wait_window %q): %w", idx+1, step.TitleContains, err)
+				}
+			case "wait_settle":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (wait_settle)", clientLabel, idx+1, len(in.Actions)))
+				}
+				timeoutMs := step.Ms
+				if timeoutMs <= 0 {
+					timeoutMs = 5000
+				}
+				if timeoutMs > 15000 {
+					timeoutMs = 15000
+				}
+				if err := waitForScreenSettleQuick(ctx, deps.Platform, step.WindowHandle, timeoutMs); err != nil {
+					return nil, fmt.Errorf("step %d (wait_settle): %w", idx+1, err)
+				}
+			case "image_click":
+				if deps.OnActivity != nil {
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (image_click)", clientLabel, idx+1, len(in.Actions)))
+				}
+				if err := executeBatchImageClick(ctx, deps, state, step); err != nil {
+					return nil, fmt.Errorf("step %d (image_click): %w", idx+1, err)
 				}
 			case "ui_wait":
 				if deps.OnActivity != nil {
@@ -1250,8 +1329,12 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 
 type uiClickInput struct {
 	MarkID       int    `json:"mark_id,omitempty" jsonschema:"Set-of-Mark ID from the last annotated screen_capture (fastest, skips re-walking the UIA tree)"`
-	Name         string `json:"name,omitempty" jsonschema:"Visible label, name, or automation_id of the UI element to click (case-insensitive; required if mark_id is omitted)"`
+	Name         string `json:"name,omitempty" jsonschema:"Visible label, name, or automation_id of the UI element to click (supports fuzzy matching; required if mark_id is omitted)"`
 	ControlType  string `json:"control_type,omitempty" jsonschema:"Optional control type filter (e.g. Button, Edit, MenuItem, TabItem, Hyperlink)"`
+	NearText     string `json:"near_text,omitempty" jsonschema:"Optional nearby label/text anchor to disambiguate duplicate buttons (e.g. click Delete near Drafts)"`
+	Occurrence   int    `json:"occurrence,omitempty" jsonschema:"1-based match index when multiple elements share a name (default 1)"`
+	ScrollToFind bool   `json:"scroll_to_find,omitempty" jsonschema:"If true and element is not yet visible, automatically scroll down up to max_scrolls times until it appears"`
+	MaxScrolls   int    `json:"max_scrolls,omitempty" jsonschema:"Maximum scroll steps when scroll_to_find=true (default 5, max 15)"`
 	Action       string `json:"action,omitempty" jsonschema:"Click type: click (default), double_click, or right_click"`
 	Method       string `json:"method,omitempty" jsonschema:"Execution method: mouse (default) or pattern (native UIA InvokePattern without moving cursor)"`
 	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Optional target window handle (default: active foreground window)"`
@@ -1340,7 +1423,15 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies, state *captureSta
 			}
 		} else {
 			var err error
-			el, err = findUIElement(ctx, deps.Platform, in.WindowHandle, in.Name, in.ControlType)
+			el, err = findUIElementSmart(ctx, deps.Platform, smartFindOptions{
+				WindowHandle: in.WindowHandle,
+				Name:         in.Name,
+				ControlType:  in.ControlType,
+				NearText:     in.NearText,
+				Occurrence:   in.Occurrence,
+				ScrollToFind: in.ScrollToFind,
+				MaxScrolls:   in.MaxScrolls,
+			})
 			if err != nil {
 				return uiClickOutput{}, err
 			}

@@ -492,6 +492,7 @@ type comUIAReqKind int
 const (
 	comUIAReqInspect comUIAReqKind = iota
 	comUIAReqAction
+	comUIAReqReadText
 )
 
 type comUIAReq struct {
@@ -504,14 +505,18 @@ type comUIAReq struct {
 	pointY          int
 	hasPoint        bool
 	focusedOnly     bool
+	selectionOnly   bool
+	maxChars        int
 	actionReq       UIActionRequest
 	resCh           chan comUIARes
 }
 
 type comUIARes struct {
-	elems     []UIElement
-	actionRes *UIActionResult
-	err       error
+	elems      []UIElement
+	actionRes  *UIActionResult
+	text       string
+	textMethod string
+	err        error
 }
 
 type comUIAWorker struct {
@@ -667,6 +672,19 @@ func (w *comUIAWorker) performAction(ctx context.Context, hwnd uintptr, req UIAc
 		return nil, err
 	}
 	return res.actionRes, nil
+}
+
+func (w *comUIAWorker) readText(ctx context.Context, hwnd uintptr, selectionOnly bool, maxChars int) (string, string, error) {
+	res, err := w.dispatch(ctx, comUIAReq{
+		kind:          comUIAReqReadText,
+		hwnd:          hwnd,
+		selectionOnly: selectionOnly,
+		maxChars:      maxChars,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return res.text, res.textMethod, nil
 }
 
 type comUIASession struct {
@@ -1355,6 +1373,9 @@ func (w *comUIAWorker) runLoop(reqCh <-chan comUIAReq, stopCh <-chan struct{}, d
 			case comUIAReqAction:
 				actRes, aErr := sess.performAction(req.hwnd, req.actionReq)
 				req.resCh <- comUIARes{actionRes: actRes, err: aErr}
+			case comUIAReqReadText:
+				txt, method, tErr := sess.readText(req.hwnd, req.selectionOnly, req.maxChars)
+				req.resCh <- comUIARes{text: txt, textMethod: method, err: tErr}
 			default:
 				elems, qErr := sess.inspect(req)
 				req.resCh <- comUIARes{elems: elems, err: qErr}
