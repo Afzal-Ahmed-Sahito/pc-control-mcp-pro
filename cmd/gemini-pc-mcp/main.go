@@ -200,12 +200,14 @@ func cmdStart(args []string) error {
 	reg := tools.NewRegistry()
 	defer reg.Close()
 
+	dataDirForDeps, _ := cfg.ResolveDataDir()
 	buildMCPServer := func(pubURL string) *mcp.Server {
 		return server.NewMCPServer(tools.Dependencies{
 			Policy:    pol,
 			Platform:  plat,
 			Transport: mode,
 			PublicURL: pubURL,
+			DataDir:   dataDirForDeps,
 			Cancel:    cancelCtrl,
 			Registry:  reg,
 			OnActivity: func(toolName, label string) {

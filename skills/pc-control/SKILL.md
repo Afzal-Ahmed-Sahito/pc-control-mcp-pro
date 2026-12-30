@@ -1,47 +1,30 @@
 ---
-name: pc-control
-description: Operating playbook for the gemini-pc-mcp PC Control connector. Use whenever controlling the host computer, reading or editing local files, running shell commands, managing windows, automating desktop apps, or running scheduled PC checkups.
+name: pc-control-pro
+description: Best-practice playbook for controlling Windows/Linux PCs with pc-control-mcp-pro (v1.1.0) — Set-of-Mark visual grounding, native Windows WinRT OCR, direct UIA pattern invocation, icon template matching, diff-only screenshots, smart waits, per-app audio mixer, hardware monitor, rich clipboard, window snapping, and reusable macros.
 ---
 
-# PC Control (`gemini-pc-mcp`) playbook
+# PC Control Pro Playbook
 
-Follow these rules whenever using the `PC Control` MCP connector so tasks finish in fewer turns, stay accurate on the host desktop, and avoid wasting model limits.
+Follow these rules whenever using the `pc-control` MCP server (`pc-control-mcp-pro` v1.1.0) for maximum speed, accuracy, and minimal wasted turns:
 
-## 1. Use silent tools first, GUI only when needed
+## 1. Pick the Fastest, Most Accurate Tool First
+- **Background work (files, git, scripts, processes, ports):** Stay silent and invisible — use `fs_*`, `shell_exec`, `process_list`, `system_monitor`, and `batch_read` / `batch`. Never click around in File Explorer or a terminal GUI when a shell/filesystem tool can do it directly.
+- **Visual GUI navigation:** Call `screen_capture(annotate=true, annotate_mode="uia")` (or `"hybrid"` for apps with mixed UIA + canvas text) to get numbered Set-of-Mark badges (`[1]`, `[2]`, …). Then click directly by ID via **`ui_click(mark_id=14)`** or **`gui_batch`** with `{"type": "mark_click", "mark_id": 14}`. Never guess raw pixel coordinates when a mark ID or UIA element exists.
+- **Direct control without fighting the cursor:** Prefer **`ui_action`** (`invoke`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `scroll_into_view`) for reliable button clicks, exact Unicode text entry, and checkbox toggles — especially on occluded windows or complex forms. Pass `fallback_to_click: true` if a control might not expose the pattern.
+- **Games, Blender, Canvas/OpenGL, remote desktops (no UIA tree):**
+  - For visible words/labels: use **`ocr_click(text="Export Now")`** (powered by built-in Windows 10/11 WinRT OCR, zero installs).
+  - For unlabeled icons/buttons: use **`image_click(template_path=...)`** to locate and click the exact icon.
+- **GPU/DirectX/Electron windows showing black frames:** Pass `prefer_dxgi=true` on `screen_capture`, `ocr_click`, or `image_click`.
 
-- If a task only needs files, code, logs, system stats, running processes, clipboard text, or terminal output, use `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage`, `shell_exec`, `shell_session_*`, `process_list`, `process_kill`, `system_info`, and `clipboard_*`.
-- `fs_search` skips `.git`, `node_modules`, `.venv`, and `vendor` directories as well as files larger than 4 MB.
-- Never open File Explorer or Notepad just to read, search, or edit a file on disk.
-- Only use visual GUI tools (`screen_capture`, `ui_inspect`, `ui_click`, `mouse_action`, `keyboard_action`, `gui_batch`) when the user wants desktop interaction or the target app has no CLI/file interface.
+## 2. Save Roundtrips & Vision Tokens
+- **Batch reads:** Group independent read-only calls (`window_list`, `system_monitor`, `fs_list`, `ui_inspect`) in **`batch_read`**.
+- **Batch GUI actions:** Chain multi-step clicks/typing/shortcuts in **`gui_batch`** (`mark_click`, `ui_action`, `ocr_click`, `type_text`, `key_combo`) with `capture_after=true` and `annotate=true`.
+- **Avoid redundant full screenshots:** Use **`skip_if_unchanged=true`** or **`diff_only=true`** on follow-up `screen_capture` calls to receive only the changed crop region (coordinates still auto-map 1:1).
+- **Never guess sleeps:** Use **`wait_for`** (`condition="ui_element" | "window" | "ocr_text" | "screen_change" | "screen_settle"`) instead of hardcoded `sleep` delays.
+- **Save repeated routines:** When the user asks to repeat a multi-step setup often, save it with **`macro_save`** (using `{{param}}` placeholders if needed) and replay it in one call via **`macro_run`**.
 
-## 2. Batch calls to save turns and latency
-
-- **Multiple reads -> `batch_read`:** Whenever you need 2 or more read-only calls (for example `screen_info` + `window_list` + `system_info`, or `fs_list` + `fs_read`, or `window_list` + `ui_inspect`), combine them into one `batch_read` call (`calls: [{"tool": "...", "args": {...}}]`). `batch_read` runs without write approval prompts. Hard caps: max 20 calls and 32 MB total images per batch. `screen_capture` with `save_temp: true` is rejected inside `batch_read` (call `screen_capture` directly or via `batch`).
-- **Multiple writes or window actions -> `batch`:** Combine independent writes, edits, or window tiling calls (such as two `window_manage` calls or several `fs_edit` calls) into one `batch` call (max 20 calls, 32 MB total images). Set `stop_on_error: true` when later calls depend on earlier ones. Never nest `batch` or `batch_read`.
-- **Multi-step GUI -> `gui_batch`:** Chain `ui_click`, `ui_wait`, `click`, `type_text`, `key_combo`, `key_press`, and `sleep` into one `gui_batch` call (max 50 steps), and set `capture_after: true` (which also supports `ocr` and `save_temp`) to inspect the updated screen in the same turn instead of making a separate `screen_capture` call.
-
-## 3. Prefer accessibility inspection where available
-
-- Call `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when you know the target window or button label) for Windows UI Automation or Linux/X11 AT-SPI controls. On Linux, this requires the desktop's AT-SPI accessibility bus and app bridge; if unavailable, fall back to screenshots and mouse coordinates.
-- Prefer `ui_click` (or `{"type": "ui_click", ...}` inside `gui_batch`) over raw `x, y` clicks whenever the element is exposed in the accessibility tree.
-- Fall back to `screen_capture` + `mouse_action` for custom-drawn views (web pages, canvas apps, games, or Electron windows with minimal accessibility trees). Use `coord_space: "screenshot"` or the coordinate mapping returned by `screen_capture` / `screen_info`. If your client omits screenshot pixels and only shows metadata, rely on `ui_inspect`, optional `ocr: true` or `save_temp: true` on `screen_capture` (call `screen_capture` directly or via `batch` when using `save_temp: true`), or `Ctrl+A` / `Ctrl+C` + `clipboard_get` (restoring the previous clipboard afterward) to read page text cleanly.
-- Linux desktop control requires an X11 session; Wayland is not currently supported.
-
-## 4. Window focus, tiling, and typing hygiene
-
-- Always focus the target window (`window_manage` with `action: "focus"`) before sending keyboard input so keystrokes never land in the Gemini app window.
-- When tiling two apps side-by-side, read monitor bounds from `screen_info`, account for the desktop panel/work area, then `move_resize` the windows. Do not assume every desktop has a 48 px taskbar or that monitor coordinates start at `(0,0)`.
-- For large text blocks, prefer `fs_write` / `fs_edit` on the file directly, or `clipboard_set` followed by `Ctrl+V` when pasting into a GUI editor.
-
-## 5. Interactive shells, phone control, and scheduled tasks
-
-- Use `shell_exec` for short one-shot commands. On Windows, `shell_exec` defaults to PowerShell (~290 ms startup per call); pass `shell: "cmd"` (~19 ms) for simple one-liners, or use `shell_session_start`, `shell_session_send`, and `shell_session_close` for multi-command work, persistent terminal state, interactive prompts, or dev servers.
-- When running from mobile or inside a scheduled Gemini task (for example checking a build, inspecting an Antigravity or IDE session, or resuming work after a limit reset), start with silent checks (`window_list`, `process_list`, `fs_read`, `shell_exec`) before taking screenshots or moving the mouse.
-- Call `notify` with a brief summary at the end of long or scheduled tasks.
-
-## 6. Safety and verification
-
-- Keep deletes reversible: `fs_manage` uses the Windows Recycle Bin or Linux desktop Trash by default where supported. Deleting a non-empty directory still requires `recursive: true` even when using Recycle Bin or Trash. Never request permanent deletion unless the user explicitly asks for it.
-- If a call is cancelled by a Windows physical `Esc` press (`ErrUserCancelled`, which triggers a 3.5 s cooldown), stop immediately and ask the user how to proceed instead of retrying.
-- Do not run destructive shell commands, kill system processes, or trigger `system_power` (`sleep` / `lock`) unless the user asked for it.
-- Verify the result (command output, `capture_after: true`, or reading back the modified lines) before reporting completion. State exact file paths, values, or errors plainly.
+## 3. Desktop, Audio, Clipboard & Safety
+- **Window layout:** Use `window_manage` with `snap_left`, `snap_right`, `snap_top_left/right`, `snap_bottom_left/right`, `center`, `topmost`, `set_opacity`, `click_through`, or `move_to_display`. Use **`desktop_manage`** for Windows Virtual Desktops.
+- **Images & Explorer files:** Use **`clipboard_image_get`**, **`clipboard_image_set`** (paste images directly into Paint/WhatsApp/Discord/PowerPoint), and **`clipboard_files_get`**.
+- **Audio & Diagnostics:** Use **`audio_mixer`** to inspect or mute individual apps (e.g. Chrome/Discord) or set exact master volume. Use **`system_monitor`** for live CPU %, battery, Wi-Fi, and listening TCP ports (`port_filter=3000`).
+- **Respect user takeover:** If a tool returns `ErrUserCancelled` (`Esc` brake) or `ErrHumanYield` (user physically moved the mouse), stop immediately and ask the user before resuming.

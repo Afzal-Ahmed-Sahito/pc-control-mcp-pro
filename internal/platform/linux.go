@@ -209,6 +209,18 @@ func (b *linuxBackend) UIAction(_ context.Context, _ UIActionRequest) (*UIAction
 	return nil, ErrUnsupported
 }
 
+func (b *linuxBackend) AudioMixer(_ context.Context, _ AudioMixerRequest) (*AudioMixerState, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) SystemMonitor(_ context.Context, _ int, _ string) (*SystemMonitorReport, error) {
+	return nil, ErrUnsupported
+}
+
+func (b *linuxBackend) ManageVirtualDesktop(_ context.Context, _ VirtualDesktopRequest) (*VirtualDesktopResult, error) {
+	return nil, ErrUnsupported
+}
+
 func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err

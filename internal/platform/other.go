@@ -104,6 +104,15 @@ func (b *otherBackend) InspectUI(_ context.Context, _ UIInspectOptions) ([]UIEle
 }
 func (b *otherBackend) Notify(_ context.Context, _, _ string) error           { return ErrUnsupported }
 func (b *otherBackend) MediaControl(_ context.Context, _ string, _ int) error { return ErrUnsupported }
+func (b *otherBackend) AudioMixer(_ context.Context, _ AudioMixerRequest) (*AudioMixerState, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) SystemMonitor(_ context.Context, _ int, _ string) (*SystemMonitorReport, error) {
+	return nil, ErrUnsupported
+}
+func (b *otherBackend) ManageVirtualDesktop(_ context.Context, _ VirtualDesktopRequest) (*VirtualDesktopResult, error) {
+	return nil, ErrUnsupported
+}
 func (b *otherBackend) RecyclePath(_ context.Context, _ string) error         { return ErrUnsupported }
 func (b *otherBackend) PowerAction(_ context.Context, _ string, _ int) error  { return ErrUnsupported }
 func (b *otherBackend) Close() error                                          { return nil }

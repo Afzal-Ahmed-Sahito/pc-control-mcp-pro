@@ -29,9 +29,10 @@ const (
 )
 
 type captureState struct {
-	mu    sync.RWMutex
-	last  *platform.ScreenCaptureResult
-	marks map[int]SetOfMark
+	mu           sync.RWMutex
+	last         *platform.ScreenCaptureResult
+	lastFull     *platform.ScreenCaptureResult // full uncropped bounds + GrayThumb for diff_only comparison
+	marks        map[int]SetOfMark
 }
 
 func (c *captureState) set(r *platform.ScreenCaptureResult) {
@@ -41,6 +42,24 @@ func (c *captureState) set(r *platform.ScreenCaptureResult) {
 	cp.JPEG = nil
 	cp.GrayThumb = nil
 	c.last = &cp
+}
+
+func (c *captureState) setFullFrame(r *platform.ScreenCaptureResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := *r
+	cp.JPEG = nil
+	if len(r.GrayThumb) > 0 {
+		cp.GrayThumb = make([]byte, len(r.GrayThumb))
+		copy(cp.GrayThumb, r.GrayThumb)
+	}
+	c.lastFull = &cp
+}
+
+func (c *captureState) getFullFrame() *platform.ScreenCaptureResult {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastFull
 }
 
 func (c *captureState) setMarks(marks []SetOfMark) {
@@ -230,6 +249,7 @@ type screenCaptureInput struct {
 	MaxMarks        int    `json:"max_marks,omitempty" jsonschema:"Maximum Set-of-Mark overlays when annotate=true (default 60, max 150)"`
 	PreferDXGI      bool   `json:"prefer_dxgi,omitempty" jsonschema:"Prefer GPU-accelerated DXGI Desktop Duplication capture on Windows (auto-falls back to GDI)"`
 	SkipIfUnchanged bool   `json:"skip_if_unchanged,omitempty" jsonschema:"If true and frame_hash matches the previous capture, skip returning the image payload to save tokens and latency"`
+	DiffOnly        bool   `json:"diff_only,omitempty" jsonschema:"If true, compare against the previous capture and crop the returned image to ONLY the region that changed (or return unchanged=true if nothing changed)"`
 	SaveTemp        bool   `json:"save_temp,omitempty" jsonschema:"Save a temporary JPEG and include its path in the response (disabled by default)"`
 }
 
@@ -278,6 +298,35 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 				return nil, mErr
 			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(meta)}}}, nil
+		}
+
+		prevFull := state.getFullFrame()
+		state.setFullFrame(res)
+
+		diffCropped := false
+		var changedPct float64
+		if in.DiffOnly && !in.Annotate && prevFull != nil &&
+			prevFull.OriginX == res.OriginX && prevFull.OriginY == res.OriginY &&
+			prevFull.SourceWidth == res.SourceWidth && prevFull.SourceHeight == res.SourceHeight {
+			if diffRect, frac, ok := computeDiffCrop(prevFull.GrayThumb, res.GrayThumb, res.ImageWidth, res.ImageHeight); ok {
+				if frac == 0 {
+					meta, mErr := json.Marshal(map[string]any{
+						"unchanged":       true,
+						"frame_hash":      res.FrameHash,
+						"capture_backend": res.CaptureBackend,
+					})
+					if mErr != nil {
+						return nil, mErr
+					}
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(meta)}}}, nil
+				}
+				changedPct = math.Round(frac*1000) / 10
+				if frac < 0.65 {
+					if cErr := cropJPEGSubRegion(res, diffRect, in.Quality); cErr == nil {
+						diffCropped = true
+					}
+				}
+			}
 		}
 
 		// Run OCR if explicitly requested or needed for OCR/hybrid Set-of-Mark annotation.
@@ -332,7 +381,7 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		}
 		state.set(res)
 
-		content, err := screenCaptureContentFull(res, imagePath, ocrText, ocrRes, ocrErr, marks)
+		content, err := screenCaptureContentFull(res, imagePath, ocrText, ocrRes, ocrErr, marks, diffCropped, changedPct)
 		if err != nil {
 			return nil, err
 		}
@@ -362,10 +411,10 @@ func recognizeScreenTextWithPlatform(ctx context.Context, plat platform.Platform
 }
 
 func screenCaptureContent(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrErr error) ([]mcp.Content, error) {
-	return screenCaptureContentFull(res, imagePath, ocrText, nil, ocrErr, nil)
+	return screenCaptureContentFull(res, imagePath, ocrText, nil, ocrErr, nil, false, 0)
 }
 
-func screenCaptureContentFull(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrRes *platform.OCRResult, ocrErr error, marks []SetOfMark) ([]mcp.Content, error) {
+func screenCaptureContentFull(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrRes *platform.OCRResult, ocrErr error, marks []SetOfMark, diffCropped bool, changedPct float64) ([]mcp.Content, error) {
 	metadata := struct {
 		*platform.ScreenCaptureResult
 		ScreenshotPath string             `json:"screenshot_path,omitempty"`
@@ -375,12 +424,16 @@ func screenCaptureContentFull(res *platform.ScreenCaptureResult, imagePath, ocrT
 		OCRError       string             `json:"ocr_error,omitempty"`
 		MarksCount     int                `json:"marks_count,omitempty"`
 		Marks          []SetOfMark        `json:"marks,omitempty"`
+		DiffCropped    bool               `json:"diff_cropped,omitempty"`
+		ChangedPercent float64            `json:"changed_percent,omitempty"`
 	}{
 		ScreenCaptureResult: res,
 		ScreenshotPath:      imagePath,
 		OCRText:             strings.TrimSpace(ocrText),
 		MarksCount:          len(marks),
 		Marks:               marks,
+		DiffCropped:         diffCropped,
+		ChangedPercent:      changedPct,
 	}
 	if ocrRes != nil {
 		metadata.OCREngine = ocrRes.Engine

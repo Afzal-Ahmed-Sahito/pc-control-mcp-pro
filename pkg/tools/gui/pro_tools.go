@@ -18,6 +18,7 @@ import (
 func registerProTools(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	registerUIAction(srv, deps, state)
 	registerOCRClick(srv, deps, state)
+	registerImageClick(srv, deps, state)
 	registerWaitFor(srv, deps, state)
 	registerCursorInfo(srv, deps)
 }

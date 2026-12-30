@@ -136,12 +136,91 @@ type WindowInfo struct {
 type WindowManageRequest struct {
 	Handle        uint64
 	TitleContains string
-	Action        string // focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, move_to_display
+	Action        string  // focus, minimize, maximize, restore, close, move_resize, snap_*, center, topmost, untopmost, move_to_display, set_opacity, click_through, no_click_through
 	X             int
 	Y             int
 	Width         int
 	Height        int
-	DisplayIndex  int // target monitor index for snap_* / center / move_to_display (-1 = window's current monitor)
+	DisplayIndex  int     // target monitor index for snap_* / center / move_to_display (-1 = window's current monitor)
+	Opacity       float64 // 0.1 to 1.0 for set_opacity
+}
+
+// AudioSessionInfo describes a single application's audio mixer session.
+type AudioSessionInfo struct {
+	PID         uint32 `json:"pid"`
+	Process     string `json:"process,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Volume      int    `json:"volume"` // 0-100
+	Muted       bool   `json:"muted"`
+	State       string `json:"state"` // active, inactive, expired
+}
+
+// AudioMixerRequest queries or mutates Windows master or per-app audio volume/mute.
+type AudioMixerRequest struct {
+	Action  string // list, set_volume, mute, unmute, toggle_mute
+	Process string // optional process/app substring filter (omit for master volume)
+	PID     uint32 // optional exact PID (takes priority over Process)
+	Volume  int    // 0-100 for set_volume
+}
+
+// AudioMixerState reports master audio state and all active per-app sessions.
+type AudioMixerState struct {
+	MasterVolume int                `json:"master_volume"`
+	MasterMuted  bool               `json:"master_muted"`
+	Matched      int                `json:"matched,omitempty"`
+	Sessions     []AudioSessionInfo `json:"sessions"`
+}
+
+// ListeningPort describes a local listening TCP socket and its owning process.
+type ListeningPort struct {
+	Protocol string `json:"protocol"`
+	Address  string `json:"address"`
+	Port     uint16 `json:"port"`
+	PID      uint32 `json:"pid"`
+	Process  string `json:"process,omitempty"`
+}
+
+// BatteryInfo describes laptop battery charge and power state.
+type BatteryInfo struct {
+	Present    bool   `json:"present"`
+	OnAC       bool   `json:"on_ac"`
+	Percent    int    `json:"percent,omitempty"`
+	Status     string `json:"status,omitempty"`
+	MinutesRem int    `json:"minutes_remaining,omitempty"`
+}
+
+// WiFiInfo describes the active Wi-Fi interface name, SSID, and signal percentage.
+type WiFiInfo struct {
+	Connected     bool   `json:"connected"`
+	SSID          string `json:"ssid,omitempty"`
+	SignalPercent int    `json:"signal_percent,omitempty"`
+	Interface     string `json:"interface,omitempty"`
+}
+
+// SystemMonitorReport provides live CPU, memory, battery, Wi-Fi, and listening TCP ports.
+type SystemMonitorReport struct {
+	CPUPercent     float64         `json:"cpu_percent"`
+	MemoryUsedMB   uint64          `json:"memory_used_mb"`
+	MemoryTotalMB  uint64          `json:"memory_total_mb"`
+	MemoryPercent  float64         `json:"memory_percent"`
+	Battery        BatteryInfo     `json:"battery"`
+	WiFi           WiFiInfo        `json:"wifi"`
+	ListeningPorts []ListeningPort `json:"listening_ports"`
+	Timestamp      time.Time       `json:"timestamp"`
+}
+
+// VirtualDesktopRequest switches Windows virtual desktops or checks window desktop membership.
+type VirtualDesktopRequest struct {
+	Action       string // next, prev, new, close, check_window
+	WindowHandle uint64 // for check_window
+}
+
+// VirtualDesktopResult reports the outcome of a virtual desktop action.
+type VirtualDesktopResult struct {
+	Action           string `json:"action"`
+	OnCurrentDesktop *bool  `json:"on_current_desktop,omitempty"`
+	DesktopID        string `json:"desktop_id,omitempty"`
+	Status           string `json:"status"`
 }
 
 // UIElement represents an element from the OS accessibility tree.
@@ -267,9 +346,12 @@ type Platform interface {
 	InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error)
 	UIAction(ctx context.Context, req UIActionRequest) (*UIActionResult, error)
 
-	// Notifications, Media, Recycle Bin & Power
+	// Notifications, Media, Audio Mixer, Hardware Monitor, Virtual Desktops, Recycle Bin & Power
 	Notify(ctx context.Context, title, message string) error
 	MediaControl(ctx context.Context, action string, steps int) error
+	AudioMixer(ctx context.Context, req AudioMixerRequest) (*AudioMixerState, error)
+	SystemMonitor(ctx context.Context, portFilter int, processFilter string) (*SystemMonitorReport, error)
+	ManageVirtualDesktop(ctx context.Context, req VirtualDesktopRequest) (*VirtualDesktopResult, error)
 	RecyclePath(ctx context.Context, path string) error
 	PowerAction(ctx context.Context, action string, brightness int) error
 

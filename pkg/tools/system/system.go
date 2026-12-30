@@ -29,6 +29,7 @@ func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerNotify(srv, deps)
 	registerMediaControl(srv, deps)
 	registerSystemPower(srv, deps)
+	registerProSystemTools(srv, deps)
 	registerResources(srv, deps)
 }
 

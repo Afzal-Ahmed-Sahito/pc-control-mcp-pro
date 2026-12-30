@@ -97,6 +97,30 @@ func TestComputeYCbCrFingerprintAndDXGICaptureAndWinRTOCR(t *testing.T) {
 	if strings.TrimSpace(emptyOCR.Text) != "" {
 		t.Logf("blank OCR returned unexpected text: %q", emptyOCR.Text)
 	}
+
+	// 5. Live Windows Core Audio Mixer list
+	audio, err := b.AudioMixer(ctx, AudioMixerRequest{Action: "list"})
+	if err != nil {
+		t.Fatalf("AudioMixer(list) failed: %v", err)
+	}
+	t.Logf("AudioMixer: master=%d%% muted=%v sessions=%d", audio.MasterVolume, audio.MasterMuted, len(audio.Sessions))
+
+	// 6. Live Hardware & Listening Ports Monitor
+	mon, err := b.SystemMonitor(ctx, 0, "")
+	if err != nil {
+		t.Fatalf("SystemMonitor failed: %v", err)
+	}
+	t.Logf("SystemMonitor: cpu=%.1f%% mem=%.1f%% battery=%v(%d%%,%s) wifi=%v(%q,%d%%) listening_ports=%d",
+		mon.CPUPercent, mon.MemoryPercent, mon.Battery.Present, mon.Battery.Percent, mon.Battery.Status,
+		mon.WiFi.Connected, mon.WiFi.SSID, mon.WiFi.SignalPercent, len(mon.ListeningPorts))
+
+	// 7. Live Virtual Desktop check_window
+	vd, err := b.ManageVirtualDesktop(ctx, VirtualDesktopRequest{Action: "check_window"})
+	if err != nil {
+		t.Logf("ManageVirtualDesktop(check_window) note: %v", err)
+	} else {
+		t.Logf("VirtualDesktop: onCurrent=%v desktopID=%s", vd.OnCurrentDesktop != nil && *vd.OnCurrentDesktop, vd.DesktopID)
+	}
 }
 
 func truncatePreview(s string, n int) string {

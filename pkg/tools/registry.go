@@ -26,6 +26,7 @@ type Dependencies struct {
 	Platform   platform.Platform
 	Transport  string // "http" or "stdio"
 	PublicURL  string // optional external HTTPS base URL (used for icon URLs)
+	DataDir    string // optional data directory for persistent macros.json
 	OnActivity func(toolName, label string)
 	Cancel     *CancelController // optional user-interrupt controller (Esc key on Windows)
 	Registry   *Registry         // populated by Register, used by the batch tool
@@ -150,8 +151,8 @@ func (r *Registry) invoke(ctx context.Context, name string, args map[string]any,
 func IsGUITool(name string) bool {
 	switch name {
 	case "screen_capture", "mouse_action", "keyboard_action", "gui_batch",
-		"ui_inspect", "ui_click", "ui_action", "ocr_click", "wait_for",
-		"cursor_info", "window_manage", "app_launch":
+		"ui_inspect", "ui_click", "ui_action", "ocr_click", "image_click",
+		"wait_for", "cursor_info", "window_manage", "desktop_manage", "app_launch":
 		return true
 	default:
 		return false
@@ -184,10 +185,20 @@ func activityLabel(ctx context.Context, tool *mcp.Tool) string {
 		action = "Invoking UI pattern"
 	case "ocr_click":
 		action = "Clicking OCR text"
+	case "image_click":
+		action = "Finding icon on screen"
 	case "wait_for":
 		action = "Waiting for UI state"
 	case "cursor_info":
 		action = "Checking cursor"
+	case "desktop_manage":
+		action = "Switching virtual desktop"
+	case "audio_mixer":
+		action = "Adjusting audio mixer"
+	case "system_monitor":
+		action = "Checking system monitor"
+	case "macro_save", "macro_run", "macro_list", "macro_delete":
+		action = "Running saved macro"
 	case "window_list":
 		action = "Checking windows"
 	case "window_manage":

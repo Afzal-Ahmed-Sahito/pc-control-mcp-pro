@@ -33,6 +33,9 @@ var (
 	procIsIconic                 = user32.NewProc("IsIconic")
 	procIsZoomed                 = user32.NewProc("IsZoomed")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
+	procGetWindowLongPtrW        = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW        = user32.NewProc("SetWindowLongPtrW")
+	procSetLayeredWindowAttrs    = user32.NewProc("SetLayeredWindowAttributes")
 	procPostMessageW             = user32.NewProc("PostMessageW")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 	procBringWindowToTop         = user32.NewProc("BringWindowToTop")
@@ -60,6 +63,11 @@ const (
 	hwndTopMost   = ^uintptr(0) // (HWND)-1
 	hwndNoTopMost = ^uintptr(1) // (HWND)-2
 	asfwAny       = uintptr(0xFFFFFFFF)
+
+	gwlExStyle      = ^uintptr(19) // GWL_EXSTYLE = -20
+	wsExLayered     = uintptr(0x00080000)
+	wsExTransparent = uintptr(0x00000020)
+	lwaAlpha        = uintptr(0x00000002)
 )
 
 // Package-level EnumWindows callback avoids exhausting Go's 2000-slot callback table on Windows.
@@ -203,6 +211,21 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 		procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 	case "untopmost":
 		procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	case "set_opacity":
+		op := req.Opacity
+		if op < 0.1 || op > 1.0 {
+			return nil, errors.New("opacity must be between 0.1 and 1.0")
+		}
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+		procSetWindowLongPtrW.Call(hwnd, gwlExStyle, exStyle|wsExLayered)
+		alpha := byte(op * 255.0)
+		procSetLayeredWindowAttrs.Call(hwnd, 0, uintptr(alpha), lwaAlpha)
+	case "click_through":
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+		procSetWindowLongPtrW.Call(hwnd, gwlExStyle, exStyle|wsExLayered|wsExTransparent)
+	case "no_click_through":
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+		procSetWindowLongPtrW.Call(hwnd, gwlExStyle, exStyle&^wsExTransparent)
 	case "move_resize":
 		if req.Width <= 0 || req.Height <= 0 {
 			return nil, errors.New("width and height must be > 0 for move_resize")

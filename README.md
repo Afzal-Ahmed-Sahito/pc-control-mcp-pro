@@ -7,7 +7,13 @@ Built on top of [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-
 - **Set-of-Mark (SoM) Visual Grounding (`screen_capture(annotate=true)`)** — Overlays crisp numbered tags (`[1]`, `[2]`, …) color-coded by role (`uia`, `ocr`, or `hybrid` mode) directly onto screenshots and stores the mark map so the agent can click or invoke controls via `ui_click(mark_id=14)` or `gui_batch` `mark_click` with near-zero misclicks.
 - **Zero-Dependency Native Windows WinRT OCR (`Windows.Media.Ocr`)** — Built into Windows 10/11 (no Tesseract install needed), warm persistent worker (~30–80 ms), returns full text **plus exact word-level physical bounding boxes**, powering `ocr_click`, `ocr_wait`, and `ocr`/`hybrid` Set-of-Mark grounding (falls back to Tesseract on Linux).
 - **True Native UIA Pattern Invocation (`ui_action`) + Rich State + 600ms Snapshot Cache** — Directly executes `Invoke`, `ValuePattern.SetValue`, `Toggle`, `SelectionItem.Select`, `ExpandCollapse`, `ScrollIntoView`, and `SetFocus` via pure-Go COM without fighting the mouse cursor or keyboard layout. `ui_inspect` now also exposes `value`, `toggle_state`, `is_selected`, `focused`, `class_name`, `help_text`, `patterns`, `point_x/point_y` element-at-point, and `focused_only` mode.
-- **GPU-Safe DXGI 1.2 Desktop Duplication (`prefer_dxgi=true`) + Frame-Diff Skipping** — Hardware-accelerated monitor capture for DirectX/Electron/GPU windows with seamless GDI fallback, plus <0.1 ms luma fingerprinting (`frame_hash`) enabling `skip_if_unchanged=true` to skip redundant screenshot tokens.
+- **GPU-Safe DXGI 1.2 Desktop Duplication (`prefer_dxgi=true`) + Diff-Only Smart Screenshots** — Hardware-accelerated monitor capture for DirectX/Electron/GPU windows with seamless GDI fallback, <0.1 ms luma fingerprinting (`skip_if_unchanged=true`), AND **`diff_only=true`** which automatically crops follow-up screenshots to **only the area that changed**!
+- **Find & Click Unlabeled Icons (`image_click`)** — Pure-Go two-stage coarse-to-fine template matcher locates and clicks any icon or graphic (Blender tools, game buttons, custom toolbars) from a reference PNG/JPEG.
+- **Per-App Volume Mixer (`audio_mixer`) & Live Hardware/Ports Monitor (`system_monitor`)** — Pure-Go Windows Core Audio COM lists all apps playing sound, mutes/unmutes individual apps (e.g. mute only Chrome or Discord), and sets exact master volume (0–100%). `system_monitor` reports live CPU %, RAM %, battery status, Wi-Fi SSID/signal, and listening TCP ports with owning process names.
+- **Saved Workflow Macros / "Muscle Memory" (`macro_save`, `macro_run`, `macro_list`, `macro_delete`)** — Save any verified multi-step workflow (with optional `{{param}}` variables) and replay it in a single call.
+- **Window Snapping, Opacity & Virtual Desktops (`window_manage`, `desktop_manage`)** — `snap_left/right/corners`, `center`, `topmost`, `set_opacity` (`0.1`–`1.0`), `click_through`, `move_to_display`, plus Windows Virtual Desktop switching and window desktop detection.
+- **Always-On Esc Panic Brake & Human Auto-Yield (`--auto-yield`)** — Physical `Esc` emergency stop works even when `--no-overlay` is enabled, and moving your mouse (>45 px) automatically yields AI control back to you.
+- **Companion Pro Skill ([skills/pc-control/SKILL.md](skills/pc-control/SKILL.md))** — Drop-in playbook teaching Gemini / Antigravity / Claude to use Set-of-Mark, `ui_action`, `ocr_click`, `image_click`, `wait_for`, and `diff_only` automatically.
 - **Event-Driven Smart Waiting (`wait_for`)** — Replaces brittle `sleep` guesses with `ui_element` (appear/disappear), `window` (open/close), `ocr_text` (appear/disappear), `screen_change`, and `screen_settle` (waits until animations/loads settle).
 - **Rich Image & File Clipboard (`clipboard_image_get`, `clipboard_image_set`, `clipboard_files_get`)** — Pure-Go Win32 `CF_DIB` / `CF_DIBV5` / `CF_HDROP` support to read screenshots from clipboard, paste local PNG/JPEG files directly into Paint/WhatsApp/Discord/PowerPoint, or read copied Explorer file paths.
 - **Window Snapping & Always-on-Top (`window_manage`)** — `snap_left`, `snap_right`, `snap_top_left`, `snap_top_right`, `snap_bottom_left`, `snap_bottom_right`, `center` (taskbar-aware work area), `topmost`, `untopmost`, and `move_to_display`.
@@ -16,17 +22,19 @@ Built on top of [`Waddah0-0/gemini-pc-mcp`](https://github.com/Waddah0-0/gemini-
 
 ---
 
-## Tool Inventory (37 Tools + 3 Resources)
+## Tool Inventory (45 Tools + 3 Resources)
 
 | Category | Tools |
 |---|---|
-| **Vision & Grounding** | `screen_info`, `screen_capture` (`annotate`, `ocr`, `prefer_dxgi`, `skip_if_unchanged`), `cursor_info` |
+| **Vision & Grounding** | `screen_info`, `screen_capture` (`annotate`, `ocr`, `prefer_dxgi`, `skip_if_unchanged`, `diff_only`), `cursor_info`, `image_click` |
 | **UI Automation** | `ui_inspect` (rich state, `point_x/y`, `focused_only`, cache), `ui_click` (`mark_id` / `name` / `method=pattern`), `ui_action` (`invoke`, `set_value`, `toggle`, `select`, `expand`, `collapse`, `focus`, `scroll_into_view`) |
 | **OCR & Smart Waits** | `ocr_click` (single/multi-word WinRT OCR click), `wait_for` (`ui_element`, `window`, `ocr_text`, `screen_change`, `screen_settle`) |
-| **Mouse, Keyboard & Batch** | `mouse_action` (`hscroll`, `drag_path`, `modifiers`, `smooth`), `keyboard_action`, `gui_batch` (`mark_click`, `ui_action`, `ocr_click`, `ocr_wait`, `hscroll`, `drag_path`, `annotate`), `batch_read`, `batch` |
-| **Windows & Apps** | `window_list`, `window_manage` (snap halves/quadrants, `center`, `topmost`, `move_to_display`), `app_launch` |
+| **Mouse, Keyboard & Batch** | `mouse_action` (`hscroll`, `drag_path`, `modifiers`, `smooth`), `keyboard_action`, `gui_batch`, `batch_read`, `batch` |
+| **Saved Macros** | `macro_save`, `macro_list`, `macro_run` (with `{{param}}` substitution), `macro_delete` |
+| **Windows & Virtual Desktops** | `window_list`, `window_manage` (snap halves/quadrants, `center`, `topmost`, `set_opacity`, `click_through`, `move_to_display`), `desktop_manage` (`next`, `prev`, `new`, `close`, `check_window`), `app_launch` |
 | **Rich Clipboard** | `clipboard_get`, `clipboard_set`, `clipboard_image_get`, `clipboard_image_set`, `clipboard_files_get` |
-| **Shell, Files & System** | `shell_exec`, `shell_session_start/send/close`, `process_list`, `process_kill`, `fs_read/write/edit/list/search/manage`, `system_info`, `notify`, `media_control`, `system_power` |
+| **Audio, Monitor & System** | `audio_mixer` (master + per-app mute/sessions), `system_monitor` (live CPU, battery, Wi-Fi, listening TCP ports), `system_info`, `notify`, `media_control`, `system_power` |
+| **Shell & Files** | `shell_exec`, `shell_session_start/send/close`, `process_list`, `process_kill`, `fs_read/write/edit/list/search/manage` |
 
 Resources: `host://system/summary`, `host://windows/open`, `host://clipboard/text`.
 

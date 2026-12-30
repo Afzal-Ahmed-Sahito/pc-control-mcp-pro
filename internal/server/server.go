@@ -29,7 +29,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 func init() {
 	info, ok := debug.ReadBuildInfo()
@@ -78,6 +78,7 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 	})
 
 	tools.RegisterBatch(srv, deps)
+	tools.RegisterMacros(srv, deps)
 	shell.Register(srv, deps)
 	fs.Register(srv, deps)
 	gui.Register(srv, deps)

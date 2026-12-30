@@ -22,6 +22,7 @@ import (
 func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerWindowList(srv, deps)
 	registerWindowManage(srv, deps)
+	registerDesktopManage(srv, deps)
 	registerAppLaunch(srv, deps)
 	registerResources(srv, deps)
 }
@@ -57,14 +58,15 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type windowManageInput struct {
-	Handle        uint64 `json:"handle,omitempty" jsonschema:"Window handle (from window_list)"`
-	TitleContains string `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name (used if handle is omitted)"`
-	Action        string `json:"action" jsonschema:"Action: focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, or move_to_display"`
-	X             int    `json:"x,omitempty" jsonschema:"Target X position (for move_resize)"`
-	Y             int    `json:"y,omitempty" jsonschema:"Target Y position (for move_resize)"`
-	Width         int    `json:"width,omitempty" jsonschema:"Target width in pixels (for move_resize)"`
-	Height        int    `json:"height,omitempty" jsonschema:"Target height in pixels (for move_resize)"`
-	DisplayIndex  *int   `json:"display_index,omitempty" jsonschema:"Target monitor index for snap_*, center, or move_to_display (omit to use the window's current monitor)"`
+	Handle        uint64  `json:"handle,omitempty" jsonschema:"Window handle (from window_list)"`
+	TitleContains string  `json:"title_contains,omitempty" jsonschema:"Case-insensitive substring matching window title or process name (used if handle is omitted)"`
+	Action        string  `json:"action" jsonschema:"Action: focus, minimize, maximize, restore, close, move_resize, snap_left, snap_right, snap_top_left, snap_top_right, snap_bottom_left, snap_bottom_right, center, topmost, untopmost, move_to_display, set_opacity, click_through, or no_click_through"`
+	X             int     `json:"x,omitempty" jsonschema:"Target X position (for move_resize)"`
+	Y             int     `json:"y,omitempty" jsonschema:"Target Y position (for move_resize)"`
+	Width         int     `json:"width,omitempty" jsonschema:"Target width in pixels (for move_resize)"`
+	Height        int     `json:"height,omitempty" jsonschema:"Target height in pixels (for move_resize)"`
+	DisplayIndex  *int    `json:"display_index,omitempty" jsonschema:"Target monitor index for snap_*, center, or move_to_display (omit to use the window's current monitor)"`
+	Opacity       float64 `json:"opacity,omitempty" jsonschema:"Window opacity 0.1-1.0 (for action=set_opacity)"`
 }
 
 type windowManageOutput struct {
@@ -76,9 +78,9 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "window_manage",
 		Title:       "Manage Window",
-		Description: "Focus, minimize, maximize, restore, move/resize, snap to monitor halves/quadrants, center, pin always-on-top, move across monitors, or close an open window by handle or title substring.",
+		Description: "Focus, minimize, maximize, restore, move/resize, snap to monitor halves/quadrants, center, pin always-on-top, set semi-transparent opacity or click-through mode, move across monitors, or close an open window by handle or title substring.",
 		InputSchema: tools.InputSchemaWithEnums[windowManageInput](map[string][]any{
-			"action": {"focus", "minimize", "maximize", "restore", "close", "move_resize", "snap_left", "snap_right", "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right", "center", "topmost", "untopmost", "move_to_display"},
+			"action": {"focus", "minimize", "maximize", "restore", "close", "move_resize", "snap_left", "snap_right", "snap_top_left", "snap_top_right", "snap_bottom_left", "snap_bottom_right", "center", "topmost", "untopmost", "move_to_display", "set_opacity", "click_through", "no_click_through"},
 		}),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    false,
@@ -99,11 +101,38 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 			Width:         in.Width,
 			Height:        in.Height,
 			DisplayIndex:  displayIdx,
+			Opacity:       in.Opacity,
 		})
 		if err != nil {
 			return windowManageOutput{}, err
 		}
 		return windowManageOutput{Action: in.Action, Window: win}, nil
+	})
+}
+
+type desktopManageInput struct {
+	Action       string `json:"action" jsonschema:"Action: next, prev, new, close, or check_window"`
+	WindowHandle uint64 `json:"window_handle,omitempty" jsonschema:"Window handle to check (for action=check_window; default active foreground window)"`
+}
+
+func registerDesktopManage(srv *mcp.Server, deps tools.Dependencies) {
+	tools.Register(srv, deps, &mcp.Tool{
+		Name:        "desktop_manage",
+		Title:       "Manage Windows Virtual Desktops",
+		Description: "Switch to the next/previous Windows Virtual Desktop, create a new virtual desktop, close the current one, or check if a window is on the currently active virtual desktop.",
+		InputSchema: tools.InputSchemaWithEnums[desktopManageInput](map[string][]any{
+			"action": {"next", "prev", "new", "close", "check_window"},
+		}),
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: tools.BoolPtr(false),
+			OpenWorldHint:   tools.BoolPtr(false),
+		},
+	}, func(ctx context.Context, in desktopManageInput) (*platform.VirtualDesktopResult, error) {
+		return deps.Platform.ManageVirtualDesktop(ctx, platform.VirtualDesktopRequest{
+			Action:       in.Action,
+			WindowHandle: in.WindowHandle,
+		})
 	})
 }
 

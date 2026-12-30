@@ -333,6 +333,9 @@ type winOverlay struct {
 // top-docked status pill overlay (centered on the primary monitor).
 func New(opts Options) Overlay {
 	if !opts.Enabled {
+		if opts.OnCancel != nil {
+			return newEscOnlyOverlay(opts.OnCancel)
+		}
 		return noopOverlay{}
 	}
 	thickness := opts.BorderThickness
