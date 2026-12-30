@@ -19,6 +19,14 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.UI.BorderColor != "#1D6BF3" {
 		t.Fatalf("expected unified default BorderColor #1D6BF3, got %q", cfg.UI.BorderColor)
 	}
+	def := DefaultConfig()
+	if cfg.UI.SmoothMouseActive() != def.UI.SmoothMouseActive() ||
+		cfg.UI.HumanAutoYieldActive() != def.UI.HumanAutoYieldActive() ||
+		cfg.UI.HideOverlayInCapture != def.UI.HideOverlayInCapture {
+		t.Fatalf("config.example.yaml UI defaults drifted from DefaultConfig(): example=(smooth=%v yield=%v hide=%v) default=(smooth=%v yield=%v hide=%v)",
+			cfg.UI.SmoothMouseActive(), cfg.UI.HumanAutoYieldActive(), cfg.UI.HideOverlayInCapture,
+			def.UI.SmoothMouseActive(), def.UI.HumanAutoYieldActive(), def.UI.HideOverlayInCapture)
+	}
 }
 
 func TestLoadMissingExplicitPathFails(t *testing.T) {
@@ -51,9 +59,9 @@ func TestLoadEmptyFileUsesDefaults(t *testing.T) {
 	if cfg.UI.BorderColor != "#1D6BF3" {
 		t.Fatalf("BorderColor = %q, want #1D6BF3", cfg.UI.BorderColor)
 	}
-	if !cfg.UI.OverlayActive() || !cfg.UI.SmoothMouseActive() || cfg.UI.TrayActive() {
-		t.Fatalf("unexpected UI defaults: overlay=%v smooth=%v tray=%v",
-			cfg.UI.OverlayActive(), cfg.UI.SmoothMouseActive(), cfg.UI.TrayActive())
+	if !cfg.UI.OverlayActive() || cfg.UI.SmoothMouseActive() || !cfg.UI.HumanAutoYieldActive() || !cfg.UI.HideOverlayInCapture || cfg.UI.TrayActive() {
+		t.Fatalf("unexpected UI defaults: overlay=%v smooth=%v yield=%v hide=%v tray=%v",
+			cfg.UI.OverlayActive(), cfg.UI.SmoothMouseActive(), cfg.UI.HumanAutoYieldActive(), cfg.UI.HideOverlayInCapture, cfg.UI.TrayActive())
 	}
 }
 
@@ -201,8 +209,11 @@ func TestDefaultConfigTrayEnabledNonNilAndTemplateYAML(t *testing.T) {
 		t.Fatalf("ReadFile template: %v", err)
 	}
 	tpl := string(tplBytes)
-	if !strings.Contains(tpl, "# gemini-pc-mcp configuration") ||
+	if !strings.Contains(tpl, "# pc-control-mcp-pro configuration") ||
 		!strings.Contains(tpl, "tray_enabled: false") ||
+		!strings.Contains(tpl, "smooth_mouse: false") ||
+		!strings.Contains(tpl, "human_auto_yield: true") ||
+		!strings.Contains(tpl, "hide_overlay_in_capture: true") ||
 		!strings.Contains(tpl, `data_dir: ""`) {
 		t.Fatalf("unexpected DefaultYAML template:\n%s", tpl)
 	}

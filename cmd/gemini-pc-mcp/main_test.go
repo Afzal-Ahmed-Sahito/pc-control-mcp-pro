@@ -55,8 +55,8 @@ func TestRevokeViaRunningDaemon(t *testing.T) {
 	if !handled || err != nil {
 		t.Fatalf("revokeViaRunningDaemon = (%v, %v), want (true, nil)", handled, err)
 	}
-	if gotHeader != "gemini-pc-mcp" {
-		t.Fatalf("X-Requested-With = %q, want gemini-pc-mcp", gotHeader)
+	if gotHeader != "pc-control-mcp-pro" {
+		t.Fatalf("X-Requested-With = %q, want pc-control-mcp-pro", gotHeader)
 	}
 
 	// Non-200 response from daemon surfaces as an error.
@@ -121,7 +121,7 @@ func TestCmdInitWritesCommentedYAMLAndRejectsPositionalArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if !strings.Contains(text, "# gemini-pc-mcp configuration") {
+	if !strings.Contains(text, "# pc-control-mcp-pro configuration") {
 		t.Fatalf("expected commented YAML from cmdInit, got:\n%s", text)
 	}
 	if strings.Contains(text, "tray_enabled: null") || !strings.Contains(text, "tray_enabled: false") {
@@ -218,7 +218,7 @@ func TestCmdRevokeValidationAndCorruptStateRecovery(t *testing.T) {
 	if startErr == nil {
 		t.Fatal("expected cmdStart to fail on corrupt oauth_state.dat")
 	}
-	if !strings.Contains(startErr.Error(), statePath) || !strings.Contains(startErr.Error(), "gemini-pc-mcp revoke") {
+	if !strings.Contains(startErr.Error(), statePath) || !strings.Contains(startErr.Error(), "pc-control-mcp-pro revoke") {
 		t.Fatalf("cmdStart error missing path or revoke guidance: %v", startErr)
 	}
 

@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Waddah0-0/gemini-pc-mcp",
-  "title": "Gemini PC MCP",
-  "description": "Control Windows and Linux/X11 PCs from Gemini, Claude, or ChatGPT: files, shell, screen, and UI.",
-  "version": "0.4.1",
-  "websiteUrl": "https://waddah0-0.github.io/gemini-pc-mcp/",
+  "name": "io.github.Afzal-Ahmed-Sahito/pc-control-mcp-pro",
+  "title": "PC Control MCP Pro",
+  "description": "Supercharged Windows and Linux/X11 Computer-Use MCP server (54 tools): desktop_snapshot, Set-of-Mark, WinRT/Tesseract OCR, UIA patterns, DXGI capture, paste_text, window_send, macros, audio mixer, and system monitor.",
+  "version": "2.0.1",
+  "websiteUrl": "https://afzal-ahmed-sahito.github.io/pc-control-mcp-pro/",
   "repository": {
-    "url": "https://github.com/Waddah0-0/gemini-pc-mcp",
+    "url": "https://github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro",
     "source": "github"
   },
   "icons": [
     {
-      "src": "https://waddah0-0.github.io/gemini-pc-mcp/assets/beacon.svg",
+      "src": "https://afzal-ahmed-sahito.github.io/pc-control-mcp-pro/assets/beacon.svg",
       "mimeType": "image/svg+xml",
       "sizes": ["any"]
     }

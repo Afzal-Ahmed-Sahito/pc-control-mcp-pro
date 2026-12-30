@@ -95,8 +95,8 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 		if name == "" {
 			return nil, fmt.Errorf("call %d needs a tool name", i+1)
 		}
-		if name == "batch" || name == "batch_read" {
-			return nil, errors.New("batch tools cannot be nested")
+		if name == "batch" || name == "batch_read" || name == "macro_run" || name == "macro_save" || name == "macro_delete" {
+			return nil, fmt.Errorf("tool %q cannot be nested inside batch or macro execution", name)
 		}
 		fn, found, err := reg.prepareCall(name, call.Args, readOnlyOnly)
 		if !found {

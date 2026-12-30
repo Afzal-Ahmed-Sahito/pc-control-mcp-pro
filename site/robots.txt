@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://waddah0-0.github.io/gemini-pc-mcp/sitemap.xml
+Sitemap: https://afzal-ahmed-sahito.github.io/pc-control-mcp-pro/sitemap.xml

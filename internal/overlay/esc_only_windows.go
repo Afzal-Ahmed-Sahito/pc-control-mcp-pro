@@ -12,18 +12,21 @@ var procGetAsyncKeyState = user32.NewProc("GetAsyncKeyState")
 
 // escOnlyOverlay provides the physical Esc emergency stop even when the visual
 // glowing screen border is disabled (--no-overlay). It polls GetAsyncKeyState(VK_ESCAPE)
-// only while AI activity was pulsed recently (idle-sleeps with zero CPU otherwise).
+// whenever any tool call is actively executing (via isActive) or during the brief
+// post-activity window after Pulse/Extend, staying idle with zero syscalls otherwise.
 type escOnlyOverlay struct {
 	onCancel    func()
-	activeUntil atomic.Int64 // UnixMilli until which Esc should trigger onCancel
+	isActive    func() bool
+	activeUntil atomic.Int64 // UnixMilli tail window after Pulse/Extend
 	stopCh      chan struct{}
 	doneCh      chan struct{}
 	once        sync.Once
 }
 
-func newEscOnlyOverlay(onCancel func()) Overlay {
+func newEscOnlyOverlay(onCancel func(), isActive func() bool) Overlay {
 	o := &escOnlyOverlay{
 		onCancel: onCancel,
+		isActive: isActive,
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
@@ -53,6 +56,13 @@ func (o *escOnlyOverlay) Close() error {
 	return nil
 }
 
+func (o *escOnlyOverlay) shouldPoll() bool {
+	if o.isActive != nil && o.isActive() {
+		return true
+	}
+	return time.Now().UnixMilli() < o.activeUntil.Load()
+}
+
 func (o *escOnlyOverlay) loop() {
 	defer close(o.doneCh)
 	ticker := time.NewTicker(30 * time.Millisecond)
@@ -64,7 +74,7 @@ func (o *escOnlyOverlay) loop() {
 		case <-o.stopCh:
 			return
 		case <-ticker.C:
-			if time.Now().UnixMilli() >= o.activeUntil.Load() {
+			if !o.shouldPoll() {
 				wasDown = false
 				continue
 			}

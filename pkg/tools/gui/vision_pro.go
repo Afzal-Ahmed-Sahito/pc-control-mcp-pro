@@ -21,6 +21,11 @@ import (
 	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
+const (
+	maxTemplateImageBytes = 10 * 1024 * 1024 // 10 MiB raw file/decoded image cap
+	maxTemplateImageDim   = 4096             // max width/height in pixels to guard against decompression bombs
+)
+
 // TemplateMatch describes the best located match of a reference icon/image on screen.
 type TemplateMatch struct {
 	X          int     `json:"x"`
@@ -90,6 +95,13 @@ func registerImageClick(srv *mcp.Server, deps tools.Dependencies, state *capture
 			if err := deps.Policy.CheckPath(p, false); err != nil {
 				return imageClickOutput{}, err
 			}
+			st, statErr := os.Stat(p)
+			if statErr != nil {
+				return imageClickOutput{}, fmt.Errorf("stat template image %q: %w", p, statErr)
+			}
+			if st.Size() > maxTemplateImageBytes {
+				return imageClickOutput{}, fmt.Errorf("template image %q exceeds maximum size of %d MB", p, maxTemplateImageBytes/(1024*1024))
+			}
 			tplBytes, err = os.ReadFile(p)
 			if err != nil {
 				return imageClickOutput{}, fmt.Errorf("read template image %q: %w", p, err)
@@ -98,22 +110,35 @@ func registerImageClick(srv *mcp.Server, deps tools.Dependencies, state *capture
 			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(b64[:idx], "data:") {
 				b64 = b64[idx+1:]
 			}
+			if len(b64) > (maxTemplateImageBytes*4/3)+16 {
+				return imageClickOutput{}, fmt.Errorf("template_base64 exceeds maximum size of %d MB", maxTemplateImageBytes/(1024*1024))
+			}
 			tplBytes, err = base64.StdEncoding.DecodeString(b64)
 			if err != nil {
 				return imageClickOutput{}, fmt.Errorf("decode template_base64: %w", err)
+			}
+			if len(tplBytes) > maxTemplateImageBytes {
+				return imageClickOutput{}, fmt.Errorf("template image exceeds maximum size of %d MB", maxTemplateImageBytes/(1024*1024))
 			}
 		} else {
 			return imageClickOutput{}, errors.New("either template_path or template_base64 is required")
 		}
 
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(tplBytes))
+		if err != nil {
+			return imageClickOutput{}, fmt.Errorf("decode template image header: %w", err)
+		}
+		if cfg.Width < 4 || cfg.Height < 4 {
+			return imageClickOutput{}, errors.New("template image must be at least 4x4 pixels")
+		}
+		if cfg.Width > maxTemplateImageDim || cfg.Height > maxTemplateImageDim {
+			return imageClickOutput{}, fmt.Errorf("template image (%dx%d) exceeds maximum dimensions of %dx%d", cfg.Width, cfg.Height, maxTemplateImageDim, maxTemplateImageDim)
+		}
 		tplImg, _, err := image.Decode(bytes.NewReader(tplBytes))
 		if err != nil {
 			return imageClickOutput{}, fmt.Errorf("decode template image: %w", err)
 		}
 		tplRGBA := toRGBA(tplImg)
-		if tplRGBA.Bounds().Dx() < 4 || tplRGBA.Bounds().Dy() < 4 {
-			return imageClickOutput{}, errors.New("template image must be at least 4x4 pixels")
-		}
 
 		displayIdx := -2
 		if in.DisplayIndex != nil {

@@ -1,6 +1,6 @@
 # Local MCP clients (stdio mode)
 
-When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need a tunnel or OAuth. Run `gemini-pc-mcp` with `--transport stdio` so the client launches it directly over stdin/stdout. Published release archives target Windows and Linux/X11; Wayland desktop control and macOS desktop control are currently unsupported (the macOS backend is stubbed). On Linux, use the Linux binary path and start the client from your X11 desktop session for GUI tools.
+When running locally with Gemini CLI, Claude Desktop, Cursor, or Antigravity, you do not need a tunnel or OAuth. Run `pc-control-mcp-pro` with `--transport stdio` so the client launches it directly over stdin/stdout. Published release archives target Windows and Linux/X11; Wayland desktop control and macOS desktop control are currently unsupported (the macOS backend is stubbed). On Linux, use the Linux binary path and start the client from your X11 desktop session for GUI tools.
 
 Linux command example:
 
@@ -8,8 +8,8 @@ Linux command example:
 {
   "mcpServers": {
     "pc-control": {
-      "command": "/home/your-user/bin/gemini-pc-mcp",
-      "args": ["start", "--transport", "stdio"]
+      "command": "/home/your-user/bin/pc-control-mcp-pro",
+      "args": ["start", "--transport", "stdio", "--profile", "balanced"]
     }
   }
 }
@@ -23,8 +23,8 @@ Add an entry to `~/.gemini/settings.json`:
 {
   "mcpServers": {
     "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
-      "args": ["start", "--transport", "stdio"]
+      "command": "C:\\path\\to\\pc-control-mcp-pro.exe",
+      "args": ["start", "--transport", "stdio", "--profile", "balanced"]
     }
   }
 }
@@ -38,8 +38,8 @@ Add the same block to `%APPDATA%\Claude\claude_desktop_config.json`:
 {
   "mcpServers": {
     "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
-      "args": ["start", "--transport", "stdio"]
+      "command": "C:\\path\\to\\pc-control-mcp-pro.exe",
+      "args": ["start", "--transport", "stdio", "--profile", "balanced"]
     }
   }
 }
@@ -53,13 +53,17 @@ Point your MCP config (`mcp.json` or `mcp_config.json`) at:
 {
   "mcpServers": {
     "pc-control": {
-      "command": "C:\\path\\to\\gemini-pc-mcp.exe",
-      "args": ["start", "--transport", "stdio", "--profile", "full"]
+      "command": "C:\\path\\to\\pc-control-mcp-pro.exe",
+      "args": ["start", "--transport", "stdio", "--profile", "balanced"]
     }
   }
 }
 ```
 
-## Using a stricter profile for local agents
+## Permission profiles & safety
 
-Pass `--profile balanced` or `--profile readonly` in `args` if you want a local coding agent to inspect screenshots, windows, and files without running arbitrary destructive shell commands. All calls in stdio mode are still written to the application's user data directory (for example `%LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl` on Windows).
+- `--profile balanced` (**recommended for everyday use**): safer default against prompt injection while allowing desktop inspection, safe reads, and controlled actions.
+- `--profile full`: unrestricted shell, filesystem, GUI, window, and system control (the built-in server default when no `--profile` flag or config is set).
+- `--profile readonly`: strictly read-only inspection tools only.
+
+You can also restrict filesystem access with `policy.allowed_paths` / `policy.denied_paths` in `config.yaml`. All calls in stdio mode are logged to the application's user data directory (for example `%LOCALAPPDATA%\pc-control-mcp-pro\audit.jsonl` on Windows).

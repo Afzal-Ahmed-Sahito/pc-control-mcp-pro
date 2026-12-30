@@ -172,12 +172,11 @@ func variantBSTR(v *comVariant) (string, bool) {
 	if v == nil || v.VT != vtBSTR {
 		return "", false
 	}
-	ptr := *(*uintptr)(unsafe.Pointer(&v.Data[0]))
-	if ptr == 0 {
+	bstr := *(**uint16)(unsafe.Pointer(&v.Data[0]))
+	if bstr == nil {
 		return "", true
 	}
-	bstr := (*uint16)(unsafe.Pointer(ptr))
-	n, _, _ := procSysStringLen.Call(ptr)
+	n, _, _ := procSysStringLen.Call(uintptr(unsafe.Pointer(bstr)))
 	if n == 0 {
 		return "", true
 	}
@@ -261,17 +260,17 @@ func readAndFreeBSTR(bstr *uint16) string {
 	return windows.UTF16ToString(unsafe.Slice(bstr, int(n)))
 }
 
-func allocBSTR(s string) (*uint16, error) {
+func allocBSTR(s string) (uintptr, error) {
 	u16, err := windows.UTF16PtrFromString(s)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	r, _, _ := procSysAllocString.Call(uintptr(unsafe.Pointer(u16)))
 	runtime.KeepAlive(u16)
 	if r == 0 {
-		return nil, errors.New("SysAllocString failed")
+		return 0, errors.New("SysAllocString failed")
 	}
-	return (*uint16)(unsafe.Pointer(r)), nil
+	return r, nil
 }
 
 func packWinPoint(x, y int) uintptr {
@@ -1266,8 +1265,8 @@ func (s *comUIASession) performAction(hwnd uintptr, req UIActionRequest) (*UIAct
 		if err != nil {
 			return nil, err
 		}
-		defer procSysFreeString.Call(uintptr(unsafe.Pointer(bstr)))
-		hr, _, _ := syscall.SyscallN(pat.vtbl[vtblValuePatternSetValue], uintptr(unsafe.Pointer(pat)), uintptr(unsafe.Pointer(bstr)))
+		defer procSysFreeString.Call(bstr)
+		hr, _, _ := syscall.SyscallN(pat.vtbl[vtblValuePatternSetValue], uintptr(unsafe.Pointer(pat)), bstr)
 		if hrFailed(hr) {
 			return nil, fmt.Errorf("ValuePattern.SetValue failed: 0x%X", uint32(hr))
 		}

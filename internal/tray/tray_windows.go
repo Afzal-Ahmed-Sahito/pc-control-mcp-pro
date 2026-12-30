@@ -260,7 +260,7 @@ func (t *winTray) runLoop() {
 		t.taskbarCreatedMsg = uint32(msgID)
 	}
 
-	title, _ := windows.UTF16PtrFromString("gemini-pc-mcp tray")
+	title, _ := windows.UTF16PtrFromString("pc-control-mcp-pro tray")
 	t.hwnd, _, _ = procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
@@ -387,10 +387,10 @@ func (t *winTray) updateNotifyIcon(action uintptr, paused bool) {
 	nid.Flags = nifMessage | nifIcon | nifTip
 	nid.CallbackMessage = wmTrayCallback
 
-	tip := "gemini-pc-mcp - Active (right-click for controls)"
+	tip := "pc-control-mcp-pro - Active (right-click for controls)"
 	nid.Icon = t.iconActive
 	if paused {
-		tip = "gemini-pc-mcp - PAUSED (kill-switch engaged)"
+		tip = "pc-control-mcp-pro - PAUSED (kill-switch engaged)"
 		nid.Icon = t.iconPaused
 	}
 	u16, _ := windows.UTF16FromString(tip)
@@ -410,10 +410,10 @@ func (t *winTray) showContextMenu() {
 		paused = t.cb.IsPaused()
 	}
 
-	header := "gemini-pc-mcp  (Active)"
+	header := "pc-control-mcp-pro  (Active)"
 	pauseLabel := "Pause Remote Access"
 	if paused {
-		header = "gemini-pc-mcp  (PAUSED)"
+		header = "pc-control-mcp-pro  (PAUSED)"
 		pauseLabel = "Resume Remote Access"
 	}
 

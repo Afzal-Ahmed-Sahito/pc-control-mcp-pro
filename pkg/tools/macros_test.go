@@ -3,6 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -112,5 +115,23 @@ func TestMacroSaveListRunSubstituteAndDelete(t *testing.T) {
 		Arguments: map[string]any{"name": "greet_flow"},
 	}); err != nil {
 		t.Fatalf("macro_delete failed: %v", err)
+	}
+
+	// Hand-edited recursive macro in macros.json must be rejected at execution time.
+	recursiveJSON := `{"loop":{"name":"loop","calls":[{"tool":"macro_run","args":{"name":"loop"}}]}}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "macros.json"), []byte(recursiveJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "macro_run",
+		Arguments: map[string]any{"name": "loop"},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected hand-edited recursive macro_run to be rejected, got ok result: %+v", res)
+	}
+	if res != nil && len(res.Content) > 0 {
+		if tc, ok := res.Content[0].(*mcp.TextContent); ok && !strings.Contains(tc.Text, "cannot be nested") {
+			t.Fatalf("expected nesting error, got %q", tc.Text)
+		}
 	}
 }

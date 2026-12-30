@@ -197,10 +197,6 @@ func (b *linuxBackend) ClipboardFilesGet(_ context.Context) ([]string, error) {
 	return nil, ErrUnsupported
 }
 
-func (b *linuxBackend) RecognizeOCR(_ context.Context, _ []byte, _, _ int, _, _ float64) (*OCRResult, error) {
-	return nil, ErrUnsupported
-}
-
 func (b *linuxBackend) CursorInfo(_ context.Context) (*CursorInfo, error) {
 	return nil, ErrUnsupported
 }
@@ -362,7 +358,7 @@ func looksLikeLinuxURI(target string) bool {
 
 func (b *linuxBackend) Notify(ctx context.Context, title, message string) error {
 	if title == "" {
-		title = "PC Control (gemini-pc-mcp)"
+		title = "PC Control (pc-control-mcp-pro)"
 	}
 	return runDesktopCommand(ctx, "notify-send", "--", title, message)
 }

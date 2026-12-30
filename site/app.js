@@ -1,34 +1,34 @@
 (function () {
   "use strict";
 
-  var REPO = "Waddah0-0/gemini-pc-mcp";
+  var REPO = "Afzal-Ahmed-Sahito/pc-control-mcp-pro";
   var DOWNLOAD_PREFIX = "https://github.com/" + REPO + "/releases/download/";
-  var CACHE_KEY = "gemini-pc-mcp-gh-cache-v3";
+  var CACHE_KEY = "pc-control-mcp-pro-gh-cache-v1";
   var CACHE_TTL_MS = 10 * 60 * 1000;
-  var THEME_KEY = "gemini-pc-mcp-theme";
+  var THEME_KEY = "pc-control-mcp-pro-theme";
 
-  var FALLBACK_TAG = "v0.4.0";
-  var FALLBACK_WIN_AMD64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_windows_amd64.zip";
-  var FALLBACK_WIN_ARM64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_windows_arm64.zip";
-  var FALLBACK_LINUX_AMD64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_linux_amd64.tar.gz";
-  var FALLBACK_LINUX_ARM64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_linux_arm64.tar.gz";
+  var FALLBACK_TAG = "v2.0.1";
+  var FALLBACK_WIN_AMD64 = DOWNLOAD_PREFIX + "v2.0.1/pc-control-mcp-pro_2.0.1_windows_amd64.zip";
+  var FALLBACK_WIN_ARM64 = DOWNLOAD_PREFIX + "v2.0.1/pc-control-mcp-pro_2.0.1_windows_arm64.zip";
+  var FALLBACK_LINUX_AMD64 = DOWNLOAD_PREFIX + "v2.0.1/pc-control-mcp-pro_2.0.1_linux_amd64.tar.gz";
+  var FALLBACK_LINUX_ARM64 = DOWNLOAD_PREFIX + "v2.0.1/pc-control-mcp-pro_2.0.1_linux_arm64.tar.gz";
 
-  const clone = "git clone https://github.com/" + REPO + ".git\ncd gemini-pc-mcp\n";
+  const clone = "git clone https://github.com/" + REPO + ".git\ncd pc-control-mcp-pro\n";
   function stdioConfig(command) {
     return JSON.stringify({
-      mcpServers: {"pc-control": {command, args: ["start", "--transport", "stdio"]}}
+      mcpServers: {"pc-control": {command, args: ["start", "--transport", "stdio", "--profile", "balanced"]}}
     }, null, 2);
   }
   const COMMANDS = {
     windows: {
-      tailscale: ".\\gemini-pc-mcp.exe start --tunnel tailscale --tray",
-      build: clone + 'go build -ldflags="-s -w" -o bin\\gemini-pc-mcp.exe .\\cmd\\gemini-pc-mcp',
-      stdio: stdioConfig("C:\\path\\to\\gemini-pc-mcp.exe")
+      tailscale: ".\\pc-control-mcp-pro.exe start --tunnel tailscale --tray",
+      build: clone + 'go build -ldflags="-s -w" -o bin\\pc-control-mcp-pro.exe .\\cmd\\gemini-pc-mcp',
+      stdio: stdioConfig("C:\\path\\to\\pc-control-mcp-pro.exe")
     },
     linux: {
-      tailscale: "./gemini-pc-mcp doctor\n./gemini-pc-mcp start --tunnel tailscale",
-      build: clone + 'CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp',
-      stdio: stdioConfig("/home/your-user/gemini-pc-mcp/bin/gemini-pc-mcp")
+      tailscale: "./pc-control-mcp-pro doctor\n./pc-control-mcp-pro start --tunnel tailscale",
+      build: clone + 'CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/pc-control-mcp-pro ./cmd/gemini-pc-mcp',
+      stdio: stdioConfig("/home/your-user/pc-control-mcp-pro/bin/pc-control-mcp-pro")
     }
   };
 

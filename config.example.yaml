@@ -1,5 +1,6 @@
 # pc-control-mcp-pro configuration
-# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml (or pass --config path/to/config.yaml)
+# Copy to %LOCALAPPDATA%\pc-control-mcp-pro\config.yaml on Windows
+# or ~/.config/pc-control-mcp-pro/config.yaml on Linux (or pass --config path/to/config.yaml)
 
 server:
   # Local bind address. Always keep on loopback (127.0.0.1) and expose via an HTTPS tunnel.
@@ -24,11 +25,14 @@ auth:
 
 policy:
   # Permission profile: "full" | "balanced" | "readonly"
+  # Built-in default is "full" for personal automation. For safer everyday use
+  # (especially with untrusted web/email content), switch this to "balanced".
   profile: "full"
   rate_limit_per_min: 120
   default_shell_timeout_sec: 60
   max_output_bytes: 32768
   disabled_tools: []
+  # Optional path restrictions (e.g. deny ~/.ssh or browser profile directories)
   allowed_paths: []
   denied_paths: []
   audit_log_path: ""
@@ -38,11 +42,11 @@ ui:
   overlay_enabled: true
   # "gui" (only during screen/mouse/keyboard/UI tools) or "all" (every tool call)
   overlay_mode: "gui"
-  # Hide the glowing inset border and status pill from screenshots and screen recordings
+  # Hide the glowing inset border and status pill from screenshots and screen recordings (default true)
   hide_overlay_in_capture: true
-  # Smoothly animate mouse movement (set false for maximum automation speed)
+  # Smoothly animate mouse movement (default false for maximum automation speed)
   smooth_mouse: false
-  # Automatically yield AI input when the user physically moves the mouse (>45 px)
+  # Automatically yield AI input when the user physically moves the mouse >45 px (default true)
   human_auto_yield: true
   # Show a Windows system tray icon in the taskbar (or pass --tray)
   tray_enabled: false

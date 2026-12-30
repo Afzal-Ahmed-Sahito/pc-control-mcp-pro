@@ -28,7 +28,7 @@ jobs:
       - name: Build Windows binary
         env:
           CGO_ENABLED: "0"
-        run: go build -ldflags="-s -w" -o bin\gemini-pc-mcp.exe .\cmd\gemini-pc-mcp
+        run: go build -ldflags="-s -w" -o bin\pc-control-mcp-pro.exe .\cmd\gemini-pc-mcp
 
   build-cross-platform:
     runs-on: ubuntu-latest

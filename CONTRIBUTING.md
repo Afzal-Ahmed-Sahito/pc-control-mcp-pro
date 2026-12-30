@@ -1,4 +1,4 @@
-# Contributing to gemini-pc-mcp
+# Contributing to pc-control-mcp-pro
 
 PRs, bug reports, and platform ports are welcome.
 
@@ -27,13 +27,13 @@ go vet ./...
 go test -v ./...
 
 # Build compact Windows binary
-go build -ldflags="-s -w" -o bin\gemini-pc-mcp.exe .\cmd\gemini-pc-mcp
+go build -ldflags="-s -w" -o bin\pc-control-mcp-pro.exe .\cmd\gemini-pc-mcp
 ```
 
 For Linux/X11, build with:
 
 ```sh
-go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
+go build -ldflags="-s -w" -o bin/pc-control-mcp-pro ./cmd/gemini-pc-mcp
 ```
 
 Linux desktop integration requires an active X11 session and the XTEST extension. `xclip` is required for clipboard operations and Unicode typing; notification, media, and brightness integrations use optional desktop commands.

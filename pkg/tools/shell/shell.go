@@ -352,7 +352,10 @@ func sweepStaleSpillFiles(dir string, maxAge time.Duration) {
 		if !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		if !strings.HasPrefix(name, "gemini-pc-mcp-stdout-") &&
+		if !strings.HasPrefix(name, "pc-control-mcp-pro-stdout-") &&
+			!strings.HasPrefix(name, "pc-control-mcp-pro-stderr-") &&
+			!strings.HasPrefix(name, "pc-control-mcp-pro-session-") &&
+			!strings.HasPrefix(name, "gemini-pc-mcp-stdout-") &&
 			!strings.HasPrefix(name, "gemini-pc-mcp-stderr-") &&
 			!strings.HasPrefix(name, "gemini-pc-mcp-session-") {
 			continue
@@ -372,7 +375,7 @@ func truncateOutput(s string, maxBytes int, label string, spill bool) (trimmed s
 		return s, false, ""
 	}
 	if spill {
-		if f, err := os.CreateTemp("", "gemini-pc-mcp-"+label+"-*.log"); err == nil {
+		if f, err := os.CreateTemp("", "pc-control-mcp-pro-"+label+"-*.log"); err == nil {
 			tmpPath := f.Name()
 			_, wErr := f.WriteString(s)
 			cErr := f.Close()

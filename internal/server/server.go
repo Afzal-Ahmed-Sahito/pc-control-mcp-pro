@@ -29,7 +29,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "2.0.0"
+var Version = "2.0.1"
 
 func init() {
 	info, ok := debug.ReadBuildInfo()
@@ -60,12 +60,12 @@ func NewMCPServer(deps tools.Dependencies) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:        "pc-control-mcp-pro",
 		Title:       "PC Control Pro",
-		Description: "Supercharged pure-Go Windows & Linux PC Control MCP server with Set-of-Mark visual grounding, native Windows WinRT OCR, UIA control pattern invocation, GPU-safe DXGI capture, smart event-driven waiting, rich image clipboard, window snapping, and Human Auto-Yield.",
+		Description: "Supercharged Go Windows & Linux/X11 PC Control MCP server with Set-of-Mark visual grounding, zero-install Windows WinRT OCR (and Linux Tesseract TSV OCR), UIA control pattern invocation, GPU-safe DXGI capture, smart event-driven waiting, rich image clipboard, window snapping, and Human Auto-Yield.",
 		Version:     Version,
 		WebsiteURL:  "https://github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro",
 		Icons:       serverIcons(deps.PublicURL),
 	}, &mcp.ServerOptions{
-		Instructions: "Supercharged pure-Go Windows & Linux PC Control MCP server (pc-control-mcp-pro v2.0.0, 54 tools). Start GUI workflows with desktop_snapshot (parallel 1-call windows + Set-of-Mark screenshot + focused control + cursor) and click by mark_id via ui_click/ui_action/gui_batch. Use paste_text for instant ~40ms clipboard-preserving text entry (250x faster than typing). Use ui_read_text for 100% exact zero-OCR window text reading. Use window_send to click/type into background windows without stealing focus or moving the mouse. Use ui_click(near_text=..., scroll_to_find=true) for disambiguated/offscreen controls, ocr_click for non-UIA apps, image_click for unlabeled icons, screen_capture(diff_only=true) to save tokens, wait_for instead of sleeps, app_list + file_search_fast + system_monitor + audio_mixer + pixel_inspect + registry_read + clipboard_history + macro_save/macro_run.",
+		Instructions: "Supercharged Windows & Linux/X11 PC Control MCP server (pc-control-mcp-pro v2.0.1, 54 tools). Start GUI workflows with desktop_snapshot (parallel 1-call windows + Set-of-Mark screenshot + focused control + cursor) and click by mark_id via ui_click/ui_action/gui_batch. Use paste_text for instant ~40ms clipboard-preserving text entry. Use ui_read_text for exact zero-OCR window text reading on Windows. Use window_send to click/type into background Win32 windows without stealing focus. Use ui_click(near_text=..., scroll_to_find=true) for disambiguated/offscreen controls, ocr_click for non-UIA apps, image_click for unlabeled icons, screen_capture(diff_only=true) to save tokens, wait_for instead of sleeps, plus app_list, file_search_fast, system_monitor, audio_mixer, pixel_inspect, registry_read, clipboard_history, and macro_save/macro_run.",
 		// Tools and resources are static for the lifetime of the server, so clients that support
 		// MCP list caching can avoid refetching them while the daemon runs.
 		SetCacheable: func(_ context.Context, req mcp.Request, c *mcp.Cacheable) {
@@ -294,7 +294,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"name":    "gemini-pc-mcp",
+			"name":    "pc-control-mcp-pro",
 			"version": Version,
 			"mcp":     "/mcp",
 		})
@@ -415,7 +415,8 @@ func loopbackOnly(next http.Handler) http.Handler {
 }
 
 func hasLocalAPIHeader(r *http.Request) bool {
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "gemini-pc-mcp")
+	v := strings.TrimSpace(r.Header.Get("X-Requested-With"))
+	return strings.EqualFold(v, "pc-control-mcp-pro") || strings.EqualFold(v, "gemini-pc-mcp")
 }
 
 func isSameOriginLoopback(r *http.Request) bool {
@@ -476,7 +477,7 @@ const localDashboardHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>gemini-pc-mcp</title>
+<title>pc-control-mcp-pro</title>
 <style>
   :root {
     --bg: #ffffff;
@@ -632,7 +633,7 @@ const localDashboardHTML = `<!doctype html>
 <main>
   <header>
     <div>
-      <h1 style="display:inline">gemini-pc-mcp</h1>
+      <h1 style="display:inline">pc-control-mcp-pro</h1>
       <span id="ver" class="ver"></span>
       <span id="status" class="status">running</span>
     </div>
@@ -782,7 +783,7 @@ function renderAudit() {
 async function refresh() {
   if (document.hidden) return;
   try {
-    const res = await fetch('/api/status', { headers: {'X-Requested-With':'gemini-pc-mcp'} });
+    const res = await fetch('/api/status', { headers: {'X-Requested-With':'pc-control-mcp-pro'} });
     if (!res.ok) {
       setOffline(true);
       return;
@@ -826,7 +827,7 @@ async function togglePause() {
     const target = !paused;
     const res = await fetch('/api/pause', {
       method: 'POST',
-      headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'},
+      headers: {'Content-Type':'application/json','X-Requested-With':'pc-control-mcp-pro'},
       body: JSON.stringify({ paused: target })
     });
     if (!res.ok) {
@@ -845,7 +846,7 @@ async function revokeAll() {
   if (offline) return;
   if (!confirm('Revoke all paired clients and tokens?')) return;
   try {
-    const res = await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
+    const res = await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'pc-control-mcp-pro'} });
     if (!res.ok) {
       showFeedback('failed to revoke clients (HTTP ' + res.status + ')', true);
       return;
@@ -864,7 +865,7 @@ async function revokeClient(clientId) {
   try {
     const res = await fetch('/api/revoke', {
       method: 'POST',
-      headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'},
+      headers: {'Content-Type':'application/json','X-Requested-With':'pc-control-mcp-pro'},
       body: JSON.stringify({ client_id: clientId })
     });
     if (!res.ok) {

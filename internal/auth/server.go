@@ -333,7 +333,7 @@ func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.
 		AuthorizationServers:   []string{base},
 		ScopesSupported:        []string{DefaultScope, "mcp:tools"},
 		BearerMethodsSupported: []string{"header"},
-		ResourceName:           "gemini-pc-mcp (" + hostnameOrDefault() + ")",
+		ResourceName:           "pc-control-mcp-pro (" + hostnameOrDefault() + ")",
 	}
 	mcpauth.ProtectedResourceMetadataHandler(meta).ServeHTTP(w, r)
 }
@@ -1239,7 +1239,7 @@ var lockoutTmpl = template.Must(template.New("lockout").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pairing locked - gemini-pc-mcp</title>
+<title>Pairing locked - pc-control-mcp-pro</title>
 <style>
   :root { color-scheme: dark; --bg: #09090b; --surface: #111114; --border: rgba(255,255,255,0.09); --text: #fafafa; --text-2: #a1a1aa; }
   * { box-sizing: border-box; }
@@ -1264,7 +1264,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Authorize gemini-pc-mcp</title>
+<title>Authorize pc-control-mcp-pro</title>
 <style>
   :root {
     color-scheme: dark;
@@ -1379,7 +1379,7 @@ var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
 <body>
 <div class="card">
   <h1>Authorize computer access</h1>
-  <p class="sub"><strong>{{.ClientName}}</strong> wants to connect to <strong>{{.HostName}}</strong> via gemini-pc-mcp.</p>
+  <p class="sub"><strong>{{.ClientName}}</strong> wants to connect to <strong>{{.HostName}}</strong> via pc-control-mcp-pro.</p>
 
   <div class="meta">
     <div class="row"><span class="k">Host PC</span><span class="v">{{.HostName}}</span></div>

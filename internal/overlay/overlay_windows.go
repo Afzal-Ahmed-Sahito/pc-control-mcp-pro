@@ -334,7 +334,7 @@ type winOverlay struct {
 func New(opts Options) Overlay {
 	if !opts.Enabled {
 		if opts.OnCancel != nil {
-			return newEscOnlyOverlay(opts.OnCancel)
+			return newEscOnlyOverlay(opts.OnCancel, opts.IsActive)
 		}
 		return noopOverlay{}
 	}

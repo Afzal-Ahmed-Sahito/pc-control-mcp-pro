@@ -1,6 +1,6 @@
 # HTTPS tunnel options
 
-The Gemini web and mobile apps require a public `https://` endpoint for custom MCP servers. `gemini-pc-mcp` always listens on loopback (`127.0.0.1:8765`) and lets you pick how to expose it.
+The Gemini web and mobile apps require a public `https://` endpoint for custom MCP servers. `pc-control-mcp-pro` always listens on loopback (`127.0.0.1:8765`) and lets you pick how to expose it.
 
 ## Comparison
 
@@ -21,12 +21,12 @@ The Gemini web and mobile apps require a public `https://` endpoint for custom M
 
 ```powershell
 # Windows
-.\bin\gemini-pc-mcp.exe start --tunnel tailscale
+.\bin\pc-control-mcp-pro.exe start --tunnel tailscale
 ```
 
 ```sh
 # Linux/X11
-./bin/gemini-pc-mcp start --tunnel tailscale
+./bin/pc-control-mcp-pro start --tunnel tailscale
 ```
 
 The first run prints a one-time Tailscale admin link if Funnel is not yet enabled on your tailnet. After enabling it, your PC keeps the same `https://<hostname>.<tailnet>.ts.net/mcp` URL across restarts and reboots.
@@ -37,7 +37,7 @@ The first run prints a one-time Tailscale admin link if Funnel is not yet enable
 2. Run:
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --tunnel ngrok
+.\bin\pc-control-mcp-pro.exe start --tunnel ngrok
 ```
 
 If you claimed a free static domain in the ngrok dashboard, pass `--ngrok-domain your-name.ngrok-free.app` (or set `tunnel.ngrok_domain` in `config.yaml`).
@@ -46,16 +46,16 @@ Note: the ngrok free tier only allows 1 running agent at a time. If you already 
 
 ## Cloudflare Tunnel (`cloudflared`)
 
-Place `cloudflared.exe` in your `PATH` or right next to `gemini-pc-mcp.exe`, then run:
+Place `cloudflared.exe` in your `PATH` or right next to `pc-control-mcp-pro.exe`, then run:
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --tunnel cloudflared
+.\bin\pc-control-mcp-pro.exe start --tunnel cloudflared
 ```
 
-`gemini-pc-mcp` runs `cloudflared` over `--protocol http2` (TCP 443) so it works on networks that block UDP QUIC port 7844. For a permanent URL on your own domain, configure a named Cloudflare Tunnel pointing to `http://127.0.0.1:8765` and start the server with:
+`pc-control-mcp-pro` runs `cloudflared` over `--protocol http2` (TCP 443) so it works on networks that block UDP QUIC port 7844. For a permanent URL on your own domain, configure a named Cloudflare Tunnel pointing to `http://127.0.0.1:8765` and start the server with:
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --public-url https://pc-mcp.yourdomain.com
+.\bin\pc-control-mcp-pro.exe start --public-url https://pc-mcp.yourdomain.com
 ```
 
 ## Bring your own proxy
@@ -63,7 +63,7 @@ Place `cloudflared.exe` in your `PATH` or right next to `gemini-pc-mcp.exe`, the
 If you already expose `127.0.0.1:8765` through Caddy, Nginx, or an SSH tunnel, pass `--public-url`:
 
 ```powershell
-.\bin\gemini-pc-mcp.exe start --public-url https://your-public-host.example
+.\bin\pc-control-mcp-pro.exe start --public-url https://your-public-host.example
 ```
 
-`gemini-pc-mcp` uses `--public-url` for its OAuth issuer URL, RFC 9728 metadata, and its strict `Host` header allowlist on `/mcp`, `/oauth/*`, and `/.well-known/*`.
+`pc-control-mcp-pro` uses `--public-url` for its OAuth issuer URL, RFC 9728 metadata, and its strict `Host` header allowlist on `/mcp`, `/oauth/*`, and `/.well-known/*`.

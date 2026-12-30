@@ -19,14 +19,14 @@ import (
 )
 
 const (
-	AppName = "gemini-pc-mcp"
+	AppName = "pc-control-mcp-pro"
 
 	ProfileFull     = "full"
 	ProfileBalanced = "balanced"
 	ProfileReadOnly = "readonly"
 )
 
-// Config holds all runtime configuration for gemini-pc-mcp.
+// Config holds all runtime configuration for pc-control-mcp-pro.
 type Config struct {
 	Server ServerConfig `yaml:"server"`
 	Tunnel TunnelConfig `yaml:"tunnel"`
@@ -48,10 +48,10 @@ type UIConfig struct {
 	IdleHideSec          int    `yaml:"idle_hide_sec"`
 }
 
-// HumanAutoYieldActive returns whether manual physical mouse movement pauses AI input (defaults false).
+// HumanAutoYieldActive returns whether manual physical mouse movement pauses AI input (defaults true).
 func (u UIConfig) HumanAutoYieldActive() bool {
 	if u.HumanAutoYield == nil {
-		return false
+		return true
 	}
 	return *u.HumanAutoYield
 }
@@ -72,10 +72,10 @@ func (u UIConfig) OverlayActive() bool {
 	return *u.OverlayEnabled
 }
 
-// SmoothMouseActive returns whether smooth eased cursor movement is enabled (defaults true).
+// SmoothMouseActive returns whether smooth eased cursor movement is enabled (defaults false for maximum speed).
 func (u UIConfig) SmoothMouseActive() bool {
 	if u.SmoothMouse == nil {
-		return true
+		return false
 	}
 	return *u.SmoothMouse
 }
@@ -163,13 +163,15 @@ func DefaultConfig() *Config {
 			MaxOutputBytes:         32768,
 		},
 		UI: UIConfig{
-			OverlayEnabled:  &t,
-			OverlayMode:     "gui",
-			SmoothMouse:     &t,
-			TrayEnabled:     &f,
-			BorderColor:     "#1D6BF3",
-			BorderThickness: 10,
-			IdleHideSec:     7,
+			OverlayEnabled:       &t,
+			OverlayMode:          "gui",
+			HideOverlayInCapture: true,
+			SmoothMouse:          &f,
+			HumanAutoYield:       &t,
+			TrayEnabled:          &f,
+			BorderColor:          "#1D6BF3",
+			BorderThickness:      10,
+			IdleHideSec:          7,
 		},
 	}
 }
@@ -237,9 +239,9 @@ func LoadWithSource(path string) (*Config, string, error) {
 
 // DefaultYAML returns a clean, commented default config.yaml template matching DefaultConfig.
 func DefaultYAML() string {
-	return `# gemini-pc-mcp configuration
-# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml on Windows
-# or ~/.config/gemini-pc-mcp/config.yaml on Linux (or pass --config path/to/config.yaml)
+	return `# pc-control-mcp-pro configuration
+# Copy to %LOCALAPPDATA%\pc-control-mcp-pro\config.yaml on Windows
+# or ~/.config/pc-control-mcp-pro/config.yaml on Linux (or pass --config path/to/config.yaml)
 
 server:
   # Local bind address. Always keep on loopback (127.0.0.1) and expose via an HTTPS tunnel.
@@ -268,12 +270,12 @@ auth:
   # Optional static OAuth client credentials (if using Gemini's Advanced OAuth fields)
   static_client_id: ""
   static_client_secret: ""
-  # Optional custom state directory for oauth_state.dat and default audit.jsonl (or GEMINI_PC_MCP_DATA_DIR)
+  # Optional custom state directory for oauth_state.dat and default audit.jsonl (or PC_CONTROL_MCP_DATA_DIR)
   data_dir: ""
 
 policy:
   # Permission profile: "full" | "balanced" | "readonly"
-  # "full" grants complete terminal, filesystem, GUI, window, and system control.
+  # "full" is the built-in default for complete personal automation; use "balanced" for safer everyday use.
   profile: "full"
   # Maximum tool calls per minute (0 = unlimited)
   rate_limit_per_min: 120
@@ -294,12 +296,12 @@ ui:
   overlay_enabled: true
   # When to show the overlay: "gui" (only during screen/mouse/keyboard/UI tools, default) or "all" (every tool call)
   overlay_mode: "gui"
-  # Hide the glowing inset border and status bar from screenshots and screen recordings (default false)
-  hide_overlay_in_capture: false
-  # Smoothly animate mouse movement instead of teleporting the cursor
-  smooth_mouse: true
-  # Automatically yield control if the user physically moves the mouse during AI input
-  human_auto_yield: false
+  # Hide the glowing inset border and status bar from screenshots and screen recordings (default true)
+  hide_overlay_in_capture: true
+  # Smoothly animate mouse movement instead of teleporting the cursor (default false for maximum speed)
+  smooth_mouse: false
+  # Automatically yield control if the user physically moves the mouse (>45 px) during AI input (default true)
+  human_auto_yield: true
   # Show a Windows system tray icon in the taskbar (or pass --tray)
   tray_enabled: false
   # Hex color for the glowing inset border (default cobalt blue)
@@ -337,30 +339,40 @@ func Save(path string, cfg *Config) error {
 	return nil
 }
 
+func firstEnv(primary, fallback string) (string, string) {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v, primary
+	}
+	if v := strings.TrimSpace(os.Getenv(fallback)); v != "" {
+		return v, fallback
+	}
+	return "", ""
+}
+
 func (c *Config) applyEnvOverrides() error {
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_HOST")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_HOST", "GEMINI_PC_MCP_HOST"); v != "" {
 		c.Server.Host = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PORT")); v != "" {
+	if v, name := firstEnv("PC_CONTROL_MCP_PORT", "GEMINI_PC_MCP_PORT"); v != "" {
 		p, err := strconv.Atoi(v)
 		if err != nil {
-			return fmt.Errorf("invalid GEMINI_PC_MCP_PORT %q: must be an integer", v)
+			return fmt.Errorf("invalid %s %q: must be an integer", name, v)
 		}
 		c.Server.Port = p
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PUBLIC_URL")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_PUBLIC_URL", "GEMINI_PC_MCP_PUBLIC_URL"); v != "" {
 		c.Server.PublicURL = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_TUNNEL")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_TUNNEL", "GEMINI_PC_MCP_TUNNEL"); v != "" {
 		c.Tunnel.Provider = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PASSPHRASE")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_PASSPHRASE", "GEMINI_PC_MCP_PASSPHRASE"); v != "" {
 		c.Auth.Passphrase = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PROFILE")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_PROFILE", "GEMINI_PC_MCP_PROFILE"); v != "" {
 		c.Policy.Profile = v
 	}
-	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_DATA_DIR")); v != "" {
+	if v, _ := firstEnv("PC_CONTROL_MCP_DATA_DIR", "GEMINI_PC_MCP_DATA_DIR"); v != "" {
 		c.Auth.DataDir = v
 	}
 	return nil

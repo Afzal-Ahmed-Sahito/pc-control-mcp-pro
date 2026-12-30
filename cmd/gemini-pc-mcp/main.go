@@ -48,7 +48,7 @@ func main() {
 	case "revoke":
 		err = cmdRevoke(os.Args[2:])
 	case "version", "--version", "-v":
-		fmt.Printf("gemini-pc-mcp %s (%s/%s, %s)\n", server.Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		fmt.Printf("pc-control-mcp-pro %s (%s/%s, %s)\n", server.Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return
 	case "help", "-h", "--help":
 		printUsage()
@@ -70,10 +70,10 @@ func printUsage() {
 }
 
 func writeUsage(w io.Writer) {
-	fmt.Fprint(w, `gemini-pc-mcp: Full-control Computer-Use MCP Server for the Gemini App and MCP Clients
+	fmt.Fprint(w, `pc-control-mcp-pro: Supercharged Computer-Use MCP Server for Gemini, Claude, Antigravity, and MCP Clients
 
 Usage:
-  gemini-pc-mcp <command> [flags]
+  pc-control-mcp-pro <command> [flags]
 
 Commands:
   start      Start the MCP server (Streamable HTTP + OAuth 2.1, or local stdio)
@@ -83,10 +83,10 @@ Commands:
   version    Print version information
 
 Quickstart (Gemini Web / Mobile App):
-  gemini-pc-mcp start --tunnel tailscale
+  pc-control-mcp-pro start --tunnel tailscale
 
-Quickstart (Local Stdio: Gemini CLI / Claude Desktop / Cursor):
-  gemini-pc-mcp start --transport stdio
+Quickstart (Local Stdio: Gemini CLI / Claude Desktop / Cursor / Antigravity):
+  pc-control-mcp-pro start --transport stdio
 `)
 }
 
@@ -100,8 +100,8 @@ func cmdStart(args []string) error {
 	ngrokDomain := fs.String("ngrok-domain", "", "Optional static ngrok domain")
 	publicURL := fs.String("public-url", "", "External HTTPS base URL (when using your own tunnel/proxy)")
 	profile := fs.String("profile", "", "Permission profile: full, balanced, or readonly")
-	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN; prefer GEMINI_PC_MCP_PASSPHRASE or config.yaml to avoid CLI exposure)")
-	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay while Gemini controls your PC")
+	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN; prefer PC_CONTROL_MCP_PASSPHRASE or config.yaml to avoid CLI exposure)")
+	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay (physical Esc brake stays active during tool calls)")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
 	autoYield := fs.Bool("auto-yield", false, "Automatically yield AI input when the user physically moves the mouse")
 	enableTray := fs.Bool("tray", false, "Show system tray controls when supported by the platform")
@@ -190,6 +190,7 @@ func cmdStart(args []string) error {
 		OnCancel: func() {
 			cancelCtrl.Trigger()
 		},
+		IsActive: cancelCtrl.HasActive,
 	})
 	defer ov.Close()
 
@@ -249,7 +250,7 @@ func cmdStart(args []string) error {
 	authStore, err := auth.NewStore(statePath)
 	if err != nil {
 		if errors.Is(err, auth.ErrCorruptState) {
-			return fmt.Errorf("OAuth state at %s is unreadable or corrupted (%w); run `gemini-pc-mcp revoke` to reset it", statePath, err)
+			return fmt.Errorf("OAuth state at %s is unreadable or corrupted (%w); run `pc-control-mcp-pro revoke` to reset it", statePath, err)
 		}
 		return fmt.Errorf("load OAuth state at %s: %w", statePath, err)
 	}
@@ -359,7 +360,7 @@ func cmdStart(args []string) error {
 func waitForHTTPShutdown(ctx context.Context, errCh <-chan error, httpSrv *http.Server, cancelCtrl *tools.CancelController, reg *tools.Registry) error {
 	select {
 	case <-ctx.Done():
-		fmt.Println("\nShutting down gemini-pc-mcp...")
+		fmt.Println("\nShutting down pc-control-mcp-pro...")
 		if cancelCtrl != nil {
 			cancelCtrl.CancelActive()
 		}
@@ -399,7 +400,7 @@ func printBanner(cfg *config.Config, listenAddr string, authSrv *auth.Server) {
 	pin, isPass := authSrv.PairingSecret()
 
 	fmt.Println()
-	fmt.Printf("  gemini-pc-mcp %s is running\n", server.Version)
+	fmt.Printf("  pc-control-mcp-pro %s is running\n", server.Version)
 	fmt.Println("  ──────────────────────────────────────────────────────────")
 	fmt.Printf("  Policy Profile  : %s\n", cfg.Policy.Profile)
 	fmt.Printf("  Local Dashboard : http://%s/ui\n", listenAddr)
@@ -510,7 +511,7 @@ func runDoctor(args []string, out io.Writer, goos string) error {
 	}
 
 	failures := 0
-	fmt.Fprintf(out, "gemini-pc-mcp doctor (%s/%s)\n", goos, runtime.GOARCH)
+	fmt.Fprintf(out, "pc-control-mcp-pro doctor (%s/%s)\n", goos, runtime.GOARCH)
 	fmt.Fprintln(out, "----------------------------------------")
 
 	plat := platform.New()
@@ -548,10 +549,12 @@ func runDoctor(args []string, out io.Writer, goos string) error {
 		fmt.Fprintln(out, "[WARN] No tunnel CLI found (install tailscale, cloudflared, or ngrok for remote Gemini App access)")
 	}
 
-	if p, err := exec.LookPath("tesseract"); err == nil {
+	if goos == "windows" {
+		fmt.Fprintln(out, "[OK]   Optional OCR available: Windows WinRT OCR (built-in Windows.Media.Ocr via PowerShell bridge)")
+	} else if p, err := exec.LookPath("tesseract"); err == nil {
 		fmt.Fprintf(out, "[OK]   Optional OCR available: tesseract (%s)\n", p)
 	} else {
-		fmt.Fprintln(out, "[INFO] Optional OCR: tesseract not found in PATH (screen_capture ocr=true requires tesseract)")
+		fmt.Fprintln(out, "[INFO] Optional OCR: tesseract not found in PATH (ocr_click / screen_capture ocr=true on Linux requires tesseract)")
 	}
 
 	cfg, loadedFrom, err := config.LoadWithSource(*cfgPath)
@@ -596,7 +599,7 @@ func revokeViaRunningDaemon(listenAddr string) (handled bool, err error) {
 	if err != nil {
 		return false, nil
 	}
-	req.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	req.Header.Set("X-Requested-With", "pc-control-mcp-pro")
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, nil

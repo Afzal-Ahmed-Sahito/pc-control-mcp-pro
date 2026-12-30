@@ -146,7 +146,7 @@ func FindBinary(name string) (string, error) {
 			return fallback, nil
 		}
 	}
-	return "", fmt.Errorf("%s binary not found in PATH or beside gemini-pc-mcp", name)
+	return "", fmt.Errorf("%s binary not found in PATH or beside pc-control-mcp-pro", name)
 }
 
 var (
@@ -340,7 +340,7 @@ var tryCloudflareRx = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.
 func startCloudflared(ctx context.Context, opts Options) (Tunnel, error) {
 	bin, err := lookPathBinary("cloudflared")
 	if err != nil {
-		return nil, errors.New("cloudflared binary not found in PATH or beside gemini-pc-mcp; install cloudflared or choose another tunnel provider")
+		return nil, errors.New("cloudflared binary not found in PATH or beside pc-control-mcp-pro; install cloudflared or choose another tunnel provider")
 	}
 
 	procCtx, cancel := context.WithCancel(context.Background())

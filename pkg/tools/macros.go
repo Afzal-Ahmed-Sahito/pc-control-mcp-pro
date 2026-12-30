@@ -265,6 +265,22 @@ func registerMacroRun(srv *mcp.Server, deps Dependencies, store *macroStore) {
 		if !ok {
 			return nil, fmt.Errorf("macro %q not found; use macro_list to see saved macros", in.Name)
 		}
+		if len(macro.Calls) == 0 {
+			return nil, fmt.Errorf("macro %q has no steps", macro.Name)
+		}
+		if len(macro.Calls) > maxBatchCalls {
+			return nil, fmt.Errorf("macro %q exceeds maximum of %d steps", macro.Name, maxBatchCalls)
+		}
+		for i, c := range macro.Calls {
+			tn := strings.ToLower(strings.TrimSpace(c.Tool))
+			if tn == "" {
+				return nil, fmt.Errorf("macro %q step %d: tool name is required", macro.Name, i+1)
+			}
+			switch tn {
+			case "batch", "batch_read", "macro_run", "macro_save", "macro_delete":
+				return nil, fmt.Errorf("macro %q step %d: tool %q cannot be nested inside a macro", macro.Name, i+1, tn)
+			}
+		}
 
 		// Substitute {{param}} placeholders into a deep copy of the call arguments.
 		calls := make([]batchCallInput, len(macro.Calls))

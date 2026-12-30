@@ -129,4 +129,17 @@ func TestImageClickTemplateMatchingAndDiffOnlyCapture(t *testing.T) {
 	if !meta.DiffCropped || meta.ImageWidth >= 320 || meta.OriginX <= 0 {
 		t.Fatalf("expected cropped diff region in top-right, got %+v", meta)
 	}
+
+	// 3. Oversized base64 template payload must be rejected before decoding.
+	huge := make([]byte, (maxTemplateImageBytes*4/3)+64)
+	for i := range huge {
+		huge[i] = 'A'
+	}
+	overRes, overErr := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "image_click",
+		Arguments: map[string]any{"template_base64": string(huge)},
+	})
+	if overErr == nil && (overRes == nil || !overRes.IsError) {
+		t.Fatalf("expected oversized template_base64 to be rejected")
+	}
 }

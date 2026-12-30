@@ -10,6 +10,7 @@ type Options struct {
 	BorderThickness int           // base inset scale in pixels (4 to 32)
 	IdleHideAfter   time.Duration // auto-hide duration after last activity
 	OnCancel        func()        // optional callback invoked when the user presses physical Esc while active (Windows)
+	IsActive        func() bool   // optional callback reporting whether any tool call is currently executing
 }
 
 // Overlay displays a click-through visual indicator while an AI agent is actively controlling the host PC.

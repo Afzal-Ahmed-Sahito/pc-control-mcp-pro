@@ -1,11 +1,16 @@
 package system
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"strings"
 
@@ -16,7 +21,11 @@ import (
 	"github.com/Afzal-Ahmed-Sahito/pc-control-mcp-pro/pkg/tools"
 )
 
-const defaultMaxClipboardBytes = 32768
+const (
+	defaultMaxClipboardBytes = 32768
+	maxClipboardImageBytes   = 20 * 1024 * 1024 // 20 MiB cap for clipboard_image_set
+	maxClipboardImageDim     = 8192             // max width/height to guard against decompression bombs
+)
 
 // Register adds system information, clipboard, notification, media, power tools, and read-only MCP resources.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
@@ -203,6 +212,13 @@ func registerClipboardImageSet(srv *mcp.Server, deps tools.Dependencies) {
 			if err := deps.Policy.CheckPath(p, false); err != nil {
 				return clipboardImageSetOutput{}, err
 			}
+			st, statErr := os.Stat(p)
+			if statErr != nil {
+				return clipboardImageSetOutput{}, fmt.Errorf("stat image file %q: %w", p, statErr)
+			}
+			if st.Size() > maxClipboardImageBytes {
+				return clipboardImageSetOutput{}, fmt.Errorf("image file %q exceeds maximum size of %d MB", p, maxClipboardImageBytes/(1024*1024))
+			}
 			raw, err = os.ReadFile(p)
 			if err != nil {
 				return clipboardImageSetOutput{}, fmt.Errorf("read image file %q: %w", p, err)
@@ -211,12 +227,23 @@ func registerClipboardImageSet(srv *mcp.Server, deps tools.Dependencies) {
 			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(b64[:idx], "data:") {
 				b64 = b64[idx+1:]
 			}
+			if len(b64) > (maxClipboardImageBytes*4/3)+16 {
+				return clipboardImageSetOutput{}, fmt.Errorf("base64_image exceeds maximum size of %d MB", maxClipboardImageBytes/(1024*1024))
+			}
 			raw, err = base64.StdEncoding.DecodeString(b64)
 			if err != nil {
 				return clipboardImageSetOutput{}, fmt.Errorf("decode base64_image: %w", err)
 			}
+			if len(raw) > maxClipboardImageBytes {
+				return clipboardImageSetOutput{}, fmt.Errorf("decoded image exceeds maximum size of %d MB", maxClipboardImageBytes/(1024*1024))
+			}
 		} else {
 			return clipboardImageSetOutput{}, errors.New("either file_path or base64_image is required")
+		}
+		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(raw)); decErr == nil {
+			if cfg.Width > maxClipboardImageDim || cfg.Height > maxClipboardImageDim {
+				return clipboardImageSetOutput{}, fmt.Errorf("image dimensions (%dx%d) exceed maximum allowed %dx%d", cfg.Width, cfg.Height, maxClipboardImageDim, maxClipboardImageDim)
+			}
 		}
 		if err := deps.Platform.ClipboardImageSet(ctx, raw); err != nil {
 			return clipboardImageSetOutput{}, err
